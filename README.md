@@ -4,6 +4,8 @@
 
 Self-hosted, zero-external-domain Proof-of-Work (PoW) CAPTCHA server, `<= 8KB` browser widget, and multi-language SDKs. Compatible with ALTCHA (`altcha-sha256-v1`), Cap.js (`cap-sha256-v1`), and Cloudflare Turnstile `/v1/siteverify`.
 
+> **Canonical Repository**: The original source of truth is hosted on **FeiCode** (`https://feicode.com/wordyeah/wordyeah-captcha`). The **GitHub `WordYeah` organization** repository (`https://github.com/WordYeah/wordyeah-captcha`) is an official read-only mirror.
+
 ## Why WordYeah Captcha
 
 - **Zero external domains**: Serve `/_challenge/widget.js`, `/_challenge/issue`, and `/_challenge/degrade` directly from your own origin. Works reliably behind strict firewalls, private intranets, and restrictive CSP policies.
@@ -30,7 +32,7 @@ docker compose -f deploy/proxy/docker-compose.yml --profile redis up -d
 
 ## Same-Origin Reverse Proxy
 
-Bind WordYeah Captcha to `127.0.0.1:18765` and expose only the three public `/_challenge/*` routes on your HTTPS domain (`captcha.example.com`). Keep `/v1/siteverify`, `/v1/public/challenge/verify`, and `/metrics` returning `404` on the public edge.
+Bind WordYeah Captcha to `127.0.0.1:18765` and expose only the three public `/_challenge/*` routes on your HTTPS domain (`captcha.wordyeah.org`). Keep `/v1/siteverify`, `/v1/public/challenge/verify`, and `/metrics` returning `404` on the public edge.
 
 Ready-to-use templates:
 - Nginx: [`deploy/proxy/nginx.conf`](./deploy/proxy/nginx.conf)
@@ -43,7 +45,7 @@ Ready-to-use templates:
 ```html
 <style>
   .wordyeah-challenge {
-    --wy-accent: #16a34a;
+    --wy-accent: #3858e9;
     --wy-radius: 8px;
   }
 </style>

@@ -4,6 +4,8 @@
 
 轻量、自托管、零外部域名的工作量证明（Proof-of-Work）人机验证服务，包含 Go 单二进制服务端、`<= 8KB` 前端组件与四语言服务端 SDK。兼容 ALTCHA（`altcha-sha256-v1`）、Cap.js（`cap-sha256-v1`）及 Cloudflare Turnstile `/v1/siteverify` 接口。
 
+> **原创归属与仓库声明**：本项目原创真源托管于 **FeiCode（`https://feicode.com/wordyeah/wordyeah-captcha`）**，**GitHub `WordYeah` 组织（`https://github.com/WordYeah/wordyeah-captcha`）** 为官方只读同步镜像。
+
 ## 核心特性
 
 - **零外部运行时域名**：前端通过同源反代直接加载 `/_challenge/widget.js` 并请求 `/_challenge/issue` 与 `/_challenge/degrade`，不依赖任何第三方 CDN 或外部域名，适用于内网、弱网与严格 CSP 站点。
@@ -30,7 +32,7 @@ docker compose -f deploy/proxy/docker-compose.yml --profile redis up -d
 
 ## 同源反向代理配置
 
-服务端建议仅监听回环地址 `127.0.0.1:18765`，在站点 HTTPS 域名（如 `captcha.example.com`）下仅开放 `/_challenge/widget.js`、`/_challenge/issue` 与 `/_challenge/degrade`。公网入口必须对 `/_challenge/verify`、`/v1/siteverify`、`/v1/public/challenge/verify` 与 `/metrics` 返回 `404`。
+服务端建议仅监听回环地址 `127.0.0.1:18765`，在站点 HTTPS 域名（如 `captcha.wordyeah.org`）下仅开放 `/_challenge/widget.js`、`/_challenge/issue` 与 `/_challenge/degrade`。公网入口必须对 `/_challenge/verify`、`/v1/siteverify`、`/v1/public/challenge/verify` 与 `/metrics` 返回 `404`。
 
 现成部署模板：
 - Nginx：[`deploy/proxy/nginx.conf`](./deploy/proxy/nginx.conf)
@@ -43,7 +45,7 @@ docker compose -f deploy/proxy/docker-compose.yml --profile redis up -d
 ```html
 <style>
   .wordyeah-challenge {
-    --wy-accent: #16a34a;
+    --wy-accent: #3858e9;
     --wy-radius: 8px;
   }
 </style>

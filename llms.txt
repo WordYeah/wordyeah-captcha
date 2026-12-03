@@ -1,6 +1,7 @@
 # WordYeah Captcha (llms.txt)
 
 > Self-hosted, zero-external-domain Proof-of-Work CAPTCHA server (Go single binary), `<= 8KB` browser widget, and multi-language SDKs (PHP, TypeScript, Python, Go). Compatible with ALTCHA (`altcha-sha256-v1`), Cap.js (`cap-sha256-v1`), and Cloudflare Turnstile `POST /v1/siteverify`.
+> Canonical source repository: FeiCode (`https://feicode.com/wordyeah/wordyeah-captcha`). Official read-only mirror: GitHub `WordYeah` organization (`https://github.com/WordYeah/wordyeah-captcha`).
 
 ## Core Docs
 - `README.md`: English overview, Docker quickstart, feature comparison, and CSS customization.

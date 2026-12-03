@@ -3,65 +3,85 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>WordYeah Captcha Interactive Playground</title>
+  <title>无言验证体验台</title>
   <style>
+    [hidden] { display: none !important; }
+
     :root {
-      --bg: #f6f7f9;
-      --surface: #ffffff;
-      --surface-subtle: #f1f3f6;
-      --border: #dfe3e8;
-      --fg: #111827;
-      --fg-muted: #525d6d;
-      --code-bg: #11161f;
-      --code-fg: #e5edf7;
-      --wy-accent: #16a34a;
+      --page: #f6f6f8;
+      --panel: #ffffff;
+      --panel-soft: #f6f6f8;
+      --line: #e5e5ea;
+      --line-strong: #d4d6df;
+      --text: #1c1e26;
+      --muted: #5c6170;
+      --quiet: #8b91a0;
+      --accent: #3858e9;
+      --accent-soft: rgba(56, 88, 233, 0.08);
+      --ok: #16a34a;
+      --ok-soft: rgba(22, 163, 74, 0.08);
+      --warn: #b45309;
+      --warn-soft: rgba(180, 83, 9, 0.08);
+      --err: #dc2626;
+      --err-soft: rgba(220, 38, 38, 0.08);
+      --code-bg: #141824;
+      --code-fg: #e2e8f0;
+      --wy-accent: #3858e9;
       --wy-radius: 8px;
       --wy-bg: #ffffff;
-      --wy-border: #d0d7de;
-      --wy-fg: #111827;
-      --ok-bg: #ecfdf3;
-      --ok-fg: #14532d;
-      --warn-bg: #fffbeb;
-      --warn-fg: #854d0e;
-      --err-bg: #fef2f2;
-      --err-fg: #991b1b;
+      --wy-border: #e5e5ea;
+      --wy-fg: #1c1e26;
+      --wy-muted: #8b91a0;
     }
 
-    [data-theme="dark"] {
-      --bg: #0c1017;
-      --surface: #141a23;
-      --surface-subtle: #1b2330;
-      --border: #273142;
-      --fg: #edf2f7;
-      --fg-muted: #98a6b8;
-      --code-bg: #080b10;
-      --code-fg: #d9e4f2;
-      --wy-bg: #18202c;
-      --wy-border: #2f3b4e;
-      --wy-fg: #edf2f7;
-      --ok-bg: #0d2818;
-      --ok-fg: #86efac;
-      --warn-bg: #2e2108;
-      --warn-fg: #fde68a;
-      --err-bg: #2f1215;
-      --err-fg: #fca5a5;
+    :root[data-theme="dark"] {
+      --page: #0b0d13;
+      --panel: #141824;
+      --panel-soft: #1a2030;
+      --line: #232a3d;
+      --line-strong: #343e59;
+      --text: #edf0f7;
+      --muted: #9aa3b8;
+      --quiet: #6d768d;
+      --accent: #5b7cfa;
+      --accent-soft: rgba(91, 124, 250, 0.14);
+      --ok: #22c55e;
+      --ok-soft: rgba(34, 197, 94, 0.12);
+      --warn: #f59e0b;
+      --warn-soft: rgba(245, 158, 11, 0.12);
+      --err: #f87171;
+      --err-soft: rgba(248, 113, 113, 0.12);
+      --code-bg: #0b0d13;
+      --code-fg: #dce4f2;
+      --wy-bg: #141824;
+      --wy-border: #232a3d;
+      --wy-fg: #edf0f7;
+      --wy-muted: #9aa3b8;
     }
 
-    * { box-sizing: border-box; }
+    *, *::before, *::after {
+      box-sizing: border-box;
+      box-shadow: none;
+    }
+
+    body, body * {
+      font-weight: 400 !important;
+    }
 
     body {
       margin: 0;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-      background: var(--bg);
-      color: var(--fg);
-      line-height: 1.5;
+      background: var(--page);
+      color: var(--text);
+      font-size: 13.5px;
+      line-height: 1.55;
       -webkit-font-smoothing: antialiased;
     }
 
     .shell {
       max-width: 1120px;
       margin: 0 auto;
-      padding: 28px 20px 48px;
+      padding: 24px 20px 48px;
     }
 
     header {
@@ -69,40 +89,117 @@
       flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      gap: 16px;
-      margin-bottom: 24px;
-      padding-bottom: 18px;
-      border-bottom: 1px solid var(--border);
+      gap: 14px 20px;
+      margin-bottom: 22px;
+      padding-bottom: 16px;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .title-group {
+      min-width: 0;
     }
 
     .title-group h1 {
       margin: 0;
-      font-size: 22px;
-      font-weight: 650;
-      letter-spacing: -0.02em;
+      font-size: 20px;
+      line-height: 1.35;
+      color: var(--text);
+      letter-spacing: 0;
     }
 
     .title-group p {
       margin: 4px 0 0;
       font-size: 13px;
-      color: var(--fg-muted);
+      color: var(--muted);
     }
 
     .header-actions {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 10px;
       flex-wrap: wrap;
     }
 
-    .pill-badge {
+    .conn-indicator {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
       font-size: 12px;
-      font-weight: 500;
+      color: var(--muted);
       padding: 4px 10px;
+      border: 1px solid var(--line);
       border-radius: 999px;
-      background: var(--surface-subtle);
-      border: 1px solid var(--border);
-      color: var(--fg-muted);
+      background: var(--panel);
+    }
+
+    .conn-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--quiet);
+      flex-shrink: 0;
+    }
+
+    .conn-indicator[data-mode="proxy"] .conn-dot,
+    .conn-indicator[data-mode="mock"] .conn-dot {
+      background: var(--ok);
+    }
+
+    .seg {
+      display: inline-flex;
+      align-items: center;
+      width: fit-content;
+      max-width: 100%;
+      gap: 2px;
+      padding: 3px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--panel-soft);
+    }
+
+    .seg button {
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      font: inherit;
+      font-size: 12px;
+      line-height: 1.4;
+      padding: 4px 10px;
+      border-radius: 6px;
+      white-space: nowrap;
+      cursor: pointer;
+      transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+    }
+
+    .seg button:hover {
+      color: var(--text);
+    }
+
+    .seg button.active {
+      background: var(--panel);
+      color: var(--accent);
+      border-color: var(--line);
+    }
+
+    .icon-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font: inherit;
+      font-size: 12px;
+      line-height: 1.4;
+      padding: 6px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--line);
+      background: var(--panel);
+      color: var(--muted);
+      cursor: pointer;
+      transition: border-color 120ms ease, color 120ms ease;
+    }
+
+    .icon-btn:hover {
+      border-color: var(--line-strong);
+      color: var(--text);
     }
 
     .grid {
@@ -117,64 +214,40 @@
     }
 
     .card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 20px;
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 18px 20px;
     }
 
     .card h2 {
-      margin: 0 0 14px;
-      font-size: 14px;
-      font-weight: 600;
-      letter-spacing: 0.01em;
-      color: var(--fg);
+      margin: 0 0 16px;
+      font-size: 14.5px;
+      line-height: 1.4;
+      color: var(--text);
     }
 
     .control {
-      margin-bottom: 14px;
+      margin-bottom: 16px;
     }
 
-    .control:last-child { margin-bottom: 0; }
+    .control:last-child {
+      margin-bottom: 0;
+    }
 
     .control label {
       display: flex;
       justify-content: space-between;
       align-items: center;
       font-size: 12px;
-      font-weight: 500;
-      color: var(--fg-muted);
-      margin-bottom: 6px;
+      color: var(--muted);
+      margin-bottom: 7px;
     }
 
-    .seg {
-      display: grid;
-      grid-auto-flow: column;
-      grid-auto-columns: 1fr;
-      gap: 4px;
-      background: var(--surface-subtle);
-      padding: 3px;
-      border-radius: 8px;
-      border: 1px solid var(--border);
-    }
-
-    .seg button {
-      border: 0;
-      background: transparent;
-      color: var(--fg-muted);
-      font: inherit;
-      font-size: 12px;
-      font-weight: 500;
-      padding: 6px 8px;
-      border-radius: 6px;
-      cursor: pointer;
-      transition: background 0.15s, color 0.15s;
-    }
-
-    .seg button.active {
-      background: var(--surface);
-      color: var(--fg);
-      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+    .control label code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 11.5px;
+      color: var(--quiet);
     }
 
     .color-row {
@@ -184,33 +257,44 @@
     }
 
     input[type="color"] {
-      width: 34px;
-      height: 30px;
-      border: 1px solid var(--border);
+      width: 32px;
+      height: 28px;
+      border: 1px solid var(--line);
       border-radius: 6px;
       padding: 2px;
-      background: var(--surface);
+      background: var(--panel);
       cursor: pointer;
     }
 
     .swatch {
-      width: 22px;
-      height: 22px;
-      border-radius: 999px;
-      border: 2px solid transparent;
+      width: 20px;
+      height: 20px;
+      border-radius: 50%;
+      border: 1px solid var(--line);
       cursor: pointer;
+      padding: 0;
+      transition: transform 120ms ease;
+    }
+
+    .swatch:hover {
+      transform: scale(1.08);
     }
 
     .swatch:focus-visible,
     .btn:focus-visible,
-    .wy-box:focus-visible {
-      outline: 2px solid var(--wy-accent);
+    .icon-btn:focus-visible,
+    .seg button:focus-visible,
+    .wy-box:focus-visible,
+    summary:focus-visible,
+    .tabs button:focus-visible {
+      outline: 2px solid var(--accent);
       outline-offset: 2px;
     }
 
     input[type="range"] {
       width: 100%;
-      accent-color: var(--wy-accent);
+      accent-color: var(--accent);
+      margin: 2px 0;
     }
 
     select, input[type="text"] {
@@ -219,36 +303,42 @@
       font: inherit;
       font-size: 13px;
       border-radius: 8px;
-      border: 1px solid var(--border);
-      background: var(--surface);
-      color: var(--fg);
+      border: 1px solid var(--line);
+      background: var(--panel);
+      color: var(--text);
+      transition: border-color 120ms ease;
+    }
+
+    select:focus, input[type="text"]:focus {
+      outline: none;
+      border-color: var(--accent);
     }
 
     .stack {
       display: grid;
-      gap: 18px;
+      gap: 16px;
+      min-width: 0;
     }
 
     .preview-stage {
-      padding: 22px;
-      border-radius: 10px;
-      background: var(--surface-subtle);
-      border: 1px dashed var(--border);
+      padding: 24px 20px;
+      border-radius: 8px;
+      background: var(--panel-soft);
+      border: 1px solid var(--line);
     }
 
     .demo-form {
-      max-width: 460px;
+      max-width: 440px;
       margin: 0 auto;
       display: grid;
-      gap: 12px;
+      gap: 14px;
     }
 
     .demo-field label {
       display: block;
       font-size: 12px;
-      font-weight: 500;
-      color: var(--fg-muted);
-      margin-bottom: 4px;
+      color: var(--muted);
+      margin-bottom: 5px;
     }
 
     .wy-host {
@@ -256,26 +346,32 @@
       width: 100%;
     }
 
+    /* 1:1 visual parity with web/wordyeah-challenge.js */
     .wy-box {
       width: 100%;
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      padding: 12px 14px;
+      padding: 11px 14px;
       border: 1px solid var(--wy-border);
       border-radius: var(--wy-radius);
       background: var(--wy-bg);
       color: var(--wy-fg);
       font: inherit;
       font-size: 14px;
+      line-height: 1.4;
       cursor: pointer;
-      transition: border-color 0.15s, box-shadow 0.15s;
+      transition: border-color 150ms ease;
       text-align: left;
     }
 
-    .wy-box:hover {
-      border-color: var(--wy-accent);
+    .wy-box[data-state="idle"]:hover {
+      border-color: var(--line-strong);
+    }
+
+    .wy-box[data-state="error"] {
+      border-color: var(--err);
     }
 
     .wy-left {
@@ -286,38 +382,49 @@
     }
 
     .wy-check {
-      width: 20px;
-      height: 20px;
-      border-radius: min(var(--wy-radius), 6px);
-      border: 2px solid var(--wy-border);
+      width: 18px;
+      height: 18px;
+      border-radius: 4px;
+      border: 1.5px solid var(--wy-muted);
       display: inline-flex;
       align-items: center;
       justify-content: center;
       flex-shrink: 0;
-      transition: background 0.15s, border-color 0.15s;
+      font-size: 11px;
+      line-height: 1;
+      transition: border-color 150ms ease, background 150ms ease;
+    }
+
+    .wy-box[data-state="idle"]:hover .wy-check {
+      border-color: var(--wy-accent);
+    }
+
+    .wy-box:not([data-state="idle"]) .wy-check {
+      border-radius: 50%;
     }
 
     .wy-box[data-state="verified"] .wy-check {
-      background: var(--wy-accent);
-      border-color: var(--wy-accent);
-      color: #ffffff;
+      background: var(--ok-soft);
+      border-color: var(--ok);
+      color: var(--ok);
     }
 
     .wy-box[data-state="solving"] .wy-check {
-      border-color: var(--wy-accent);
-      border-top-color: transparent;
-      border-radius: 999px;
-      animation: wy-spin 0.75s linear infinite;
+      border-color: var(--wy-border);
+      border-top-color: var(--wy-accent);
+      animation: wy-spin 0.8s linear infinite;
     }
 
     .wy-box[data-state="degraded"] .wy-check {
-      border-color: #d97706;
-      color: #d97706;
+      background: var(--warn-soft);
+      border-color: var(--warn);
+      color: var(--warn);
     }
 
     .wy-box[data-state="error"] .wy-check {
-      border-color: #dc2626;
-      color: #dc2626;
+      background: var(--err-soft);
+      border-color: var(--err);
+      color: var(--err);
     }
 
     @keyframes wy-spin {
@@ -325,84 +432,252 @@
     }
 
     .wy-brand {
-      font-size: 12px;
-      color: var(--fg-muted);
+      font-size: 11.5px;
+      color: var(--wy-muted);
       white-space: nowrap;
       flex-shrink: 0;
     }
 
-    .wy-brand:empty { display: none; }
+    .wy-brand:empty {
+      display: none;
+    }
+
+    .status-note {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--line);
+      background: var(--panel);
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+
+    .status-note[data-kind="ok"] {
+      color: var(--text);
+    }
+
+    .status-note[data-kind="ok"] .status-dot {
+      background: var(--ok);
+    }
+
+    .status-note[data-kind="warn"] {
+      color: var(--warn);
+    }
+
+    .status-note[data-kind="warn"] .status-dot {
+      background: var(--warn);
+    }
+
+    .status-note[data-kind="err"] {
+      color: var(--err);
+    }
+
+    .status-note[data-kind="err"] .status-dot {
+      background: var(--err);
+    }
+
+    .status-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      background: var(--quiet);
+    }
 
     .actions-row {
       display: flex;
       flex-wrap: wrap;
+      align-items: center;
       gap: 8px;
-      margin-top: 14px;
+      padding-top: 2px;
     }
 
     .btn {
       font: inherit;
-      font-size: 12px;
-      font-weight: 550;
-      padding: 8px 12px;
+      font-size: 12.5px;
+      line-height: 1.4;
+      padding: 6px 13px;
       border-radius: 8px;
-      border: 1px solid var(--border);
-      background: var(--surface);
-      color: var(--fg);
+      border: 1px solid var(--line);
+      background: transparent;
+      color: var(--muted);
       cursor: pointer;
+      transition: border-color 120ms ease, color 120ms ease, background 120ms ease;
+    }
+
+    .btn:hover:not(:disabled) {
+      border-color: var(--line-strong);
+      color: var(--text);
+      background: var(--panel);
+    }
+
+    .btn-ghost {
+      border-color: transparent;
+    }
+
+    .btn-ghost:hover:not(:disabled) {
+      border-color: var(--line);
+      background: var(--panel);
     }
 
     .btn-primary {
-      background: var(--wy-accent);
-      border-color: var(--wy-accent);
+      background: var(--accent);
+      border-color: var(--accent);
       color: #ffffff;
     }
 
+    .btn-primary:hover:not(:disabled) {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+      opacity: 0.92;
+    }
+
     .btn:disabled {
-      opacity: 0.55;
+      opacity: 0.45;
       cursor: not-allowed;
     }
 
-    .metrics-bar {
+    /* Compact 4-column hairline-divided KPI strip (review-polish.css) */
+    .wy-summary-strip {
       display: grid;
       grid-template-columns: repeat(4, minmax(0, 1fr));
-      gap: 10px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: var(--panel);
+      overflow: hidden;
     }
 
     @media (max-width: 640px) {
-      .metrics-bar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .wy-summary-strip {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+      .wy-summary-item:nth-child(1),
+      .wy-summary-item:nth-child(2) {
+        border-bottom: 1px solid var(--line);
+      }
+      .wy-summary-item:nth-child(2) {
+        border-right: 0;
+      }
     }
 
-    .metric {
-      background: var(--surface-subtle);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 10px 12px;
+    .wy-summary-item {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding: 13px 16px;
+      min-width: 0;
+      border-right: 1px solid var(--line);
     }
 
-    .metric .k {
-      font-size: 11px;
-      color: var(--fg-muted);
+    .wy-summary-item:last-child {
+      border-right: 0;
     }
 
-    .metric .v {
-      margin-top: 2px;
-      font-size: 15px;
-      font-weight: 650;
+    .wy-summary-item__label {
+      font-size: 11.5px;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .wy-summary-item__val {
+      font-size: 17px;
+      line-height: 1.25;
+      color: var(--text);
       font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
 
-    .status-banner {
-      padding: 10px 12px;
-      border-radius: 8px;
+    /* Collapsible L4 developer payloads & embed drawer */
+    details.dev-drawer {
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: var(--panel);
+      overflow: hidden;
+    }
+
+    details.dev-drawer summary {
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 13px 18px;
+      cursor: pointer;
       font-size: 13px;
+      color: var(--muted);
+      user-select: none;
+      transition: color 120ms ease, background 120ms ease;
+    }
+
+    details.dev-drawer summary::-webkit-details-marker {
       display: none;
     }
 
-    .status-banner.show { display: block; }
-    .status-banner.ok { background: var(--ok-bg); color: var(--ok-fg); }
-    .status-banner.warn { background: var(--warn-bg); color: var(--warn-fg); }
-    .status-banner.err { background: var(--err-bg); color: var(--err-fg); }
+    details.dev-drawer summary:hover {
+      color: var(--text);
+      background: var(--panel-soft);
+    }
+
+    .chevron {
+      width: 16px;
+      height: 16px;
+      color: var(--quiet);
+      transition: transform 150ms ease;
+      flex-shrink: 0;
+    }
+
+    details.dev-drawer[open] .chevron {
+      transform: rotate(180deg);
+    }
+
+    .drawer-body {
+      padding: 0 18px 18px;
+      border-top: 1px solid var(--line);
+    }
+
+    .drawer-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      padding: 10px 0;
+    }
+
+    .tabs {
+      display: flex;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+
+    .tabs button {
+      font: inherit;
+      font-size: 12px;
+      padding: 4px 10px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+    }
+
+    .tabs button:hover {
+      color: var(--text);
+      background: var(--panel-soft);
+    }
+
+    .tabs button.active {
+      background: var(--accent-soft);
+      color: var(--accent);
+      border-color: rgba(56, 88, 233, 0.2);
+    }
 
     pre {
       margin: 0;
@@ -412,33 +687,9 @@
       color: var(--code-fg);
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
       font-size: 12px;
-      line-height: 1.5;
+      line-height: 1.55;
       overflow-x: auto;
       max-height: 280px;
-    }
-
-    .tabs {
-      display: flex;
-      gap: 6px;
-      margin-bottom: 10px;
-      flex-wrap: wrap;
-    }
-
-    .tabs button {
-      font: inherit;
-      font-size: 12px;
-      padding: 5px 10px;
-      border-radius: 6px;
-      border: 1px solid var(--border);
-      background: var(--surface-subtle);
-      color: var(--fg-muted);
-      cursor: pointer;
-    }
-
-    .tabs button.active {
-      background: var(--fg);
-      color: var(--surface);
-      border-color: var(--fg);
     }
   </style>
 </head>
@@ -446,83 +697,87 @@
   <div class="shell">
     <header>
       <div class="title-group">
-        <h1 id="pageTitle">WordYeah Captcha Interactive Playground</h1>
-        <p id="pageSubtitle">Zero external CDN. Test theme tokens, PoW solve latency, /v1/siteverify receipts, replay rejection, and HTTP 202 degrade flow.</p>
+        <h1 id="pageTitle">无言验证体验台</h1>
+        <p id="pageSubtitle">本地零外链，体验主题样式、计算耗时与防重放核验。</p>
       </div>
       <div class="header-actions">
-        <span class="pill-badge" id="backendModeBadge">Detecting backend...</span>
-        <button class="btn" id="themeToggleBtn" type="button">Dark</button>
+        <span class="conn-indicator" id="backendModeWrap" data-mode="standalone">
+          <span class="conn-dot" aria-hidden="true"></span>
+          <span id="backendModeBadge">正在检测服务</span>
+        </span>
+        <div class="seg" id="langSeg" role="group" aria-label="界面语言">
+          <button type="button" data-lang="zh" class="active">中文</button>
+          <button type="button" data-lang="en">English</button>
+        </div>
+        <button class="icon-btn" id="themeToggleBtn" type="button">
+          <svg id="themeIcon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
+          </svg>
+          <span id="themeToggleLabel">深色</span>
+        </button>
       </div>
     </header>
 
     <div class="grid">
-      <section class="card" aria-label="Configuration">
-        <h2 id="cfgHeading">Widget Controls</h2>
+      <section class="card" aria-labelledby="cfgHeading">
+        <h2 id="cfgHeading">组件设置</h2>
 
         <div class="control">
-          <label for="langSeg"><span id="lblLang">Language</span></label>
-          <div class="seg" id="langSeg">
-            <button type="button" data-lang="zh" class="active">中文</button>
-            <button type="button" data-lang="en">English</button>
+          <label for="modeSeg"><span id="lblMode">触发方式</span></label>
+          <div class="seg" id="modeSeg" role="group" aria-labelledby="lblMode">
+            <button type="button" data-mode="checkbox" class="active" id="modeOptCheckbox">点击验证</button>
+            <button type="button" data-mode="auto" id="modeOptAuto">自动验证</button>
+            <button type="button" data-mode="invisible" id="modeOptInvisible">无感验证</button>
           </div>
         </div>
 
         <div class="control">
-          <label for="modeSeg"><span id="lblMode">Trigger Mode</span></label>
-          <div class="seg" id="modeSeg">
-            <button type="button" data-mode="checkbox" class="active">checkbox</button>
-            <button type="button" data-mode="auto">auto</button>
-            <button type="button" data-mode="invisible">invisible</button>
-          </div>
-        </div>
-
-        <div class="control">
-          <label for="brandSelect"><span id="lblBrand">Brand Badge (data-brand)</span></label>
+          <label for="brandSelect"><span id="lblBrand">右侧标识</span></label>
           <select id="brandSelect">
-            <option value="__default__">Default (无言验证 / WordYeah)</option>
-            <option value="人机校验">Custom: 人机校验</option>
-            <option value="Human Check">Custom: Human Check</option>
-            <option value="">White-label hidden (data-brand="")</option>
+            <option value="__default__" id="brandOptDefault">默认（无言验证）</option>
+            <option value="人机校验" id="brandOptZh">自定义：人机校验</option>
+            <option value="Human Check" id="brandOptEn">自定义：Human Check</option>
+            <option value="" id="brandOptNone">隐藏标识（白标模式）</option>
           </select>
         </div>
 
         <div class="control">
           <label for="accentPicker">
-            <span id="lblAccent">--wy-accent</span>
-            <code id="accentVal">#16a34a</code>
+            <span id="lblAccent">强调色</span>
+            <code id="accentVal">#3858e9</code>
           </label>
           <div class="color-row">
-            <input type="color" id="accentPicker" value="#16a34a" aria-label="Accent color">
-            <button type="button" class="swatch" data-color="#16a34a" style="background:#16a34a" title="Green"></button>
-            <button type="button" class="swatch" data-color="#2563eb" style="background:#2563eb" title="Blue"></button>
-            <button type="button" class="swatch" data-color="#0f766e" style="background:#0f766e" title="Teal"></button>
-            <button type="button" class="swatch" data-color="#7c3aed" style="background:#7c3aed" title="Violet"></button>
-            <button type="button" class="swatch" data-color="#111827" style="background:#111827" title="Ink"></button>
+            <input type="color" id="accentPicker" value="#3858e9" aria-label="强调色">
+            <button type="button" class="swatch" data-color="#3858e9" style="background:#3858e9" aria-label="#3858e9"></button>
+            <button type="button" class="swatch" data-color="#16a34a" style="background:#16a34a" aria-label="#16a34a"></button>
+            <button type="button" class="swatch" data-color="#0f766e" style="background:#0f766e" aria-label="#0f766e"></button>
+            <button type="button" class="swatch" data-color="#4c1d95" style="background:#4c1d95" aria-label="#4c1d95"></button>
+            <button type="button" class="swatch" data-color="#1c1e26" style="background:#1c1e26" aria-label="#1c1e26"></button>
           </div>
         </div>
 
         <div class="control">
           <label for="radiusRange">
-            <span id="lblRadius">--wy-radius</span>
+            <span id="lblRadius">圆角大小</span>
             <code id="radiusVal">8px</code>
           </label>
           <input type="range" id="radiusRange" min="0" max="20" step="1" value="8">
         </div>
 
         <div class="control">
-          <label for="sitekeyInput"><span id="lblSitekey">Sitekey</span></label>
-          <input type="text" id="sitekeyInput" value="demo-sitekey">
+          <label for="sitekeyInput"><span id="lblSitekey">站点标识</span></label>
+          <input type="text" id="sitekeyInput" value="wordyeah-playground">
         </div>
       </section>
 
       <section class="stack">
         <div class="card">
-          <h2 id="stageHeading">Live Preview</h2>
+          <h2 id="stageHeading">实时预览</h2>
           <div class="preview-stage">
             <form class="demo-form" id="demoForm">
               <div class="demo-field">
-                <label for="demoEmail" id="lblEmail">Sample Form Field</label>
-                <input id="demoEmail" type="text" value="user@example.com" autocomplete="off">
+                <label for="demoEmail" id="lblEmail">示例邮箱</label>
+                <input id="demoEmail" type="text" value="member@wordyeah.org" autocomplete="off">
               </div>
 
               <div class="wy-host" id="widgetMount">
@@ -535,49 +790,66 @@
                 </button>
               </div>
 
-              <div class="status-banner" id="statusBanner" role="status"></div>
+              <div class="status-note" id="statusBanner" role="status" hidden>
+                <span class="status-dot" aria-hidden="true"></span>
+                <span id="statusBannerText"></span>
+              </div>
 
               <div class="actions-row">
-                <button type="button" class="btn btn-primary" id="solveVerifyBtn">Solve &amp; Verify</button>
-                <button type="button" class="btn" id="replayBtn" disabled>Test Replay Reject</button>
-                <button type="button" class="btn" id="degradeBtn">Simulate Timeout (HTTP 202)</button>
-                <button type="button" class="btn" id="resetBtn">Reset</button>
+                <button type="button" class="btn btn-primary" id="solveVerifyBtn">开始验证</button>
+                <button type="button" class="btn" id="replayBtn" disabled>测试重复提交</button>
+                <button type="button" class="btn" id="degradeBtn">模拟超时降级</button>
+                <button type="button" class="btn btn-ghost" id="resetBtn">重置</button>
               </div>
             </form>
           </div>
         </div>
 
-        <div class="card">
-          <h2 id="telemetryHeading">Live Telemetry</h2>
-          <div class="metrics-bar">
-            <div class="metric">
-              <div class="k" id="mSolveLabel">Solve Time</div>
-              <div class="v" id="mSolveVal">-</div>
-            </div>
-            <div class="metric">
-              <div class="k" id="mVerifyLabel">Verify RTT</div>
-              <div class="v" id="mVerifyVal">-</div>
-            </div>
-            <div class="metric">
-              <div class="k" id="mIterLabel">Iterations</div>
-              <div class="v" id="mIterVal">-</div>
-            </div>
-            <div class="metric">
-              <div class="k" id="mTierLabel">Tier / Provider</div>
-              <div class="v" id="mTierVal">-</div>
-            </div>
+        <div class="wy-summary-strip" aria-label="实时指标">
+          <div class="wy-summary-item">
+            <span class="wy-summary-item__label" id="mSolveLabel">求解耗时</span>
+            <span class="wy-summary-item__val" id="mSolveVal">-</span>
+          </div>
+          <div class="wy-summary-item">
+            <span class="wy-summary-item__label" id="mVerifyLabel">后端确认</span>
+            <span class="wy-summary-item__val" id="mVerifyVal">-</span>
+          </div>
+          <div class="wy-summary-item">
+            <span class="wy-summary-item__label" id="mIterLabel">哈希次数</span>
+            <span class="wy-summary-item__val" id="mIterVal">-</span>
+          </div>
+          <div class="wy-summary-item">
+            <span class="wy-summary-item__label" id="mTierLabel">当前状态</span>
+            <span class="wy-summary-item__val" id="mTierVal">待验证</span>
           </div>
         </div>
 
-        <div class="card">
-          <div class="tabs" id="outputTabs">
-            <button type="button" data-tab="verify" class="active">/v1/siteverify JSON</button>
-            <button type="button" data-tab="issue">/v1/public/challenge/issue</button>
-            <button type="button" data-tab="degrade">/v1/public/challenge/degrade</button>
-            <button type="button" data-tab="embed">Embed Snippet</button>
+        <details class="dev-drawer" id="devDrawer">
+          <summary>
+            <span id="drawerSummaryText">开发者原始报文与嵌入代码</span>
+            <svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m6 9 6 6 6-6"></path>
+            </svg>
+          </summary>
+          <div class="drawer-body">
+            <div class="drawer-bar">
+              <div class="tabs" id="outputTabs">
+                <button type="button" data-tab="verify" class="active" id="tabVerify">核验返回</button>
+                <button type="button" data-tab="issue" id="tabIssue">挑战签发</button>
+                <button type="button" data-tab="degrade" id="tabDegrade">降级响应</button>
+                <button type="button" data-tab="embed" id="tabEmbed">嵌入代码</button>
+              </div>
+              <button type="button" class="icon-btn" id="copyOutputBtn">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                </svg>
+                <span id="copyBtnLabel">复制</span>
+              </button>
+            </div>
+            <pre id="outputPre">{ "status": "idle" }</pre>
           </div>
-          <pre id="outputPre">{ "status": "idle", "hint": "Click the widget or 'Solve & Verify' to run a live challenge." }</pre>
-        </div>
+        </details>
       </section>
     </div>
   </div>
@@ -589,7 +861,7 @@
         lang: "zh",
         mode: "checkbox",
         brand: "__default__",
-        accent: "#16a34a",
+        accent: "#3858e9",
         radius: 8,
         activeTab: "verify",
         lastToken: null,
@@ -597,47 +869,163 @@
         lastVerify: null,
         lastDegrade: null,
         busy: false,
-        backendMode: "standalone"
+        backendMode: "standalone",
+        upstream: "",
+        statusKey: "idle"
       };
 
       const copy = {
         zh: {
-          title: "WordYeah Captcha（无言验证）交互体验台",
-          subtitle: "零外部 CDN。实时调试主题变量、SHA-256 求解耗时、/v1/siteverify 返回、重放拒收与 HTTP 202 降级流程。",
+          docTitle: "无言验证体验台",
+          title: "无言验证体验台",
+          subtitle: "本地零外链，体验主题样式、计算耗时与防重放核验。",
+          themeLight: "浅色",
+          themeDark: "深色",
+          connDetecting: "正在检测服务",
+          connMock: "本地模拟服务",
+          connProxy: "已连接本地服务",
+          connStandalone: "浏览器本地演示",
+          cfgHeading: "组件设置",
+          lblMode: "触发方式",
+          modeCheckbox: "点击验证",
+          modeAuto: "自动验证",
+          modeInvisible: "无感验证",
+          lblBrand: "右侧标识",
+          brandDefault: "默认（无言验证）",
+          brandZh: "自定义：人机校验",
+          brandEn: "自定义：Human Check",
+          brandNone: "隐藏标识（白标模式）",
+          lblAccent: "强调色",
+          lblRadius: "圆角大小",
+          lblSitekey: "站点标识",
+          stageHeading: "实时预览",
+          lblEmail: "示例邮箱",
           idle: "点击进行人机验证",
           solving: "正在完成安全校验...",
           verified: "验证已通过",
-          degraded: "网络超时，已转入人工审核队列 (HTTP 202)",
-          error: "验证失败，点击重试",
-          invisibleIdle: "隐式模式：表单提交时自动触发求解",
-          solveBtn: "求解并核验",
-          replayBtn: "测试重放拒收",
-          degradeBtn: "模拟超时降级 (202)",
+          degraded: "已转入审核队列",
+          error: "验证失败，请重试",
+          invisibleIdle: "无感模式：提交表单时自动完成验证",
+          solveBtn: "开始验证",
+          replayBtn: "测试重复提交",
+          degradeBtn: "模拟超时降级",
           resetBtn: "重置",
-          defaultBrand: "无言验证"
+          defaultBrand: "无言验证",
+          mSolve: "求解耗时",
+          mVerify: "后端确认",
+          mIter: "哈希次数",
+          mStatus: "当前状态",
+          stIdle: "待验证",
+          stSolving: "验证中",
+          stVerified: "已通过",
+          stReplayed: "已拒收重放",
+          stDegraded: "已降级审核",
+          stError: "未通过",
+          drawerSummary: "开发者原始报文与嵌入代码",
+          tabVerify: "核验返回",
+          tabIssue: "挑战签发",
+          tabDegrade: "降级响应",
+          tabEmbed: "嵌入代码",
+          copy: "复制",
+          copied: "已复制",
+          okBanner: (s, r) => `验证已通过（计算 ${s} 毫秒，后端确认 ${r} 毫秒）`,
+          errBanner: (reason) => `核验未通过：${reason}`,
+          replayOk: "重复提交已被服务端拒绝，防重放机制生效。",
+          replayWarn: "当前为浏览器本地演示模式，启动本地服务后可验证防重放拒收。",
+          degradeWarn: "已模拟超时降级，表单内容已保留并转入审核队列。"
         },
         en: {
-          title: "WordYeah Captcha Interactive Playground",
-          subtitle: "Zero external CDN. Inspect CSS tokens, SHA-256 solve latency, /v1/siteverify receipts, replay rejection, and HTTP 202 degradation.",
-          idle: "Click to verify you are human",
-          solving: "Completing security check...",
-          verified: "Verification passed",
-          degraded: "Timed out, queued for moderation (HTTP 202)",
-          error: "Verification failed, click to retry",
+          docTitle: "WordYeah Captcha Playground",
+          title: "WordYeah Captcha Playground",
+          subtitle: "Zero external links. Test themes, solve latency, and replay protection.",
+          themeLight: "Light",
+          themeDark: "Dark",
+          connDetecting: "Checking service",
+          connMock: "Local mock server",
+          connProxy: "Connected to server",
+          connStandalone: "Browser preview",
+          cfgHeading: "Widget Settings",
+          lblMode: "Trigger Mode",
+          modeCheckbox: "Checkbox",
+          modeAuto: "Auto",
+          modeInvisible: "Invisible",
+          lblBrand: "Brand Label",
+          brandDefault: "Default (WordYeah)",
+          brandZh: "Custom: 人机校验",
+          brandEn: "Custom: Human Check",
+          brandNone: "Hidden (White-label)",
+          lblAccent: "Accent Color",
+          lblRadius: "Corner Radius",
+          lblSitekey: "Site Key",
+          stageHeading: "Live Preview",
+          lblEmail: "Sample Email",
+          idle: "Click to verify",
+          solving: "Verifying...",
+          verified: "Verified",
+          degraded: "Queued for review",
+          error: "Verification failed, retry",
           invisibleIdle: "Invisible mode: solves automatically on submit",
-          solveBtn: "Solve & Verify",
-          replayBtn: "Test Replay Reject",
-          degradeBtn: "Simulate Timeout (202)",
+          solveBtn: "Verify Now",
+          replayBtn: "Test Replay",
+          degradeBtn: "Simulate Timeout",
           resetBtn: "Reset",
-          defaultBrand: "WordYeah"
+          defaultBrand: "WordYeah",
+          mSolve: "Solve Time",
+          mVerify: "Server Verify",
+          mIter: "Hash Count",
+          mStatus: "Status",
+          stIdle: "Idle",
+          stSolving: "Verifying",
+          stVerified: "Verified",
+          stReplayed: "Replay Rejected",
+          stDegraded: "Queued",
+          stError: "Rejected",
+          drawerSummary: "Developer Payloads & Embed Code",
+          tabVerify: "Verify Response",
+          tabIssue: "Challenge Issue",
+          tabDegrade: "Degrade Response",
+          tabEmbed: "Embed Code",
+          copy: "Copy",
+          copied: "Copied",
+          okBanner: (s, r) => `Verified (${s} ms solve, ${r} ms server verify)`,
+          errBanner: (reason) => `Verification rejected: ${reason}`,
+          replayOk: "Replay rejected by server as expected.",
+          replayWarn: "Browser preview has no replay store. Run the local server to test replay rejection.",
+          degradeWarn: "Timeout fallback simulated. Submission preserved and queued for review."
         }
       };
 
       const $ = (id) => document.getElementById(id);
 
+      function renderConnBadge() {
+        const c = copy[state.lang];
+        const wrap = $("backendModeWrap");
+        wrap.dataset.mode = state.backendMode;
+        if (state.backendMode === "mock") $("backendModeBadge").textContent = c.connMock;
+        else if (state.backendMode === "proxy") $("backendModeBadge").textContent = c.connProxy;
+        else $("backendModeBadge").textContent = c.connStandalone;
+      }
+
+      function renderStatusMetric() {
+        const c = copy[state.lang];
+        const map = {
+          idle: c.stIdle,
+          solving: c.stSolving,
+          verified: c.stVerified,
+          replayed: c.stReplayed,
+          degraded: c.stDegraded,
+          error: c.stError
+        };
+        $("mTierVal").textContent = map[state.statusKey] || c.stIdle;
+      }
+
       function applyTheme() {
         document.documentElement.setAttribute("data-theme", state.theme);
-        $("themeToggleBtn").textContent = state.theme === "dark" ? "Light" : "Dark";
+        const c = copy[state.lang];
+        $("themeToggleLabel").textContent = state.theme === "dark" ? c.themeLight : c.themeDark;
+        $("themeIcon").innerHTML = state.theme === "dark"
+          ? '<circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2m-7.07-17.07 1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2m-17.07 7.07 1.41-1.41m11.32-11.32 1.41-1.41"></path>'
+          : '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>';
       }
 
       function applyTokens() {
@@ -650,19 +1038,54 @@
 
       function applyCopy() {
         const c = copy[state.lang];
+        document.documentElement.lang = state.lang === "zh" ? "zh-CN" : "en";
+        document.title = c.docTitle;
         $("pageTitle").textContent = c.title;
         $("pageSubtitle").textContent = c.subtitle;
+        $("cfgHeading").textContent = c.cfgHeading;
+        $("lblMode").textContent = c.lblMode;
+        $("modeOptCheckbox").textContent = c.modeCheckbox;
+        $("modeOptAuto").textContent = c.modeAuto;
+        $("modeOptInvisible").textContent = c.modeInvisible;
+        $("lblBrand").textContent = c.lblBrand;
+        $("brandOptDefault").textContent = c.brandDefault;
+        $("brandOptZh").textContent = c.brandZh;
+        $("brandOptEn").textContent = c.brandEn;
+        $("brandOptNone").textContent = c.brandNone;
+        $("lblAccent").textContent = c.lblAccent;
+        $("lblRadius").textContent = c.lblRadius;
+        $("lblSitekey").textContent = c.lblSitekey;
+        $("stageHeading").textContent = c.stageHeading;
+        $("lblEmail").textContent = c.lblEmail;
         $("solveVerifyBtn").textContent = c.solveBtn;
         $("replayBtn").textContent = c.replayBtn;
         $("degradeBtn").textContent = c.degradeBtn;
         $("resetBtn").textContent = c.resetBtn;
+        $("mSolveLabel").textContent = c.mSolve;
+        $("mVerifyLabel").textContent = c.mVerify;
+        $("mIterLabel").textContent = c.mIter;
+        $("mTierLabel").textContent = c.mStatus;
+        $("drawerSummaryText").textContent = c.drawerSummary;
+        $("tabVerify").textContent = c.tabVerify;
+        $("tabIssue").textContent = c.tabIssue;
+        $("tabDegrade").textContent = c.tabDegrade;
+        $("tabEmbed").textContent = c.tabEmbed;
+        $("copyBtnLabel").textContent = c.copy;
+        $("themeToggleLabel").textContent = state.theme === "dark" ? c.themeLight : c.themeDark;
+
         const brandText = state.brand === "__default__" ? c.defaultBrand : state.brand;
         $("wyBrand").textContent = brandText;
 
         const btn = $("wyButton");
-        if (btn.dataset.state === "idle") {
-          $("wyStatus").textContent = state.mode === "invisible" ? c.invisibleIdle : c.idle;
-        }
+        const st = btn.dataset.state;
+        if (st === "idle") $("wyStatus").textContent = state.mode === "invisible" ? c.invisibleIdle : c.idle;
+        else if (st === "solving") $("wyStatus").textContent = c.solving;
+        else if (st === "verified") $("wyStatus").textContent = c.verified;
+        else if (st === "degraded") $("wyStatus").textContent = c.degraded;
+        else if (st === "error") $("wyStatus").textContent = c.error;
+
+        renderConnBadge();
+        renderStatusMetric();
         renderEmbedIfActive();
       }
 
@@ -674,24 +1097,26 @@
         $("wyStatus").textContent = statusText;
         if (nextState === "verified") chk.textContent = "✓";
         else if (nextState === "degraded") chk.textContent = "!";
-        else if (nextState === "error") chk.textContent = "×";
+        else if (nextState === "error") chk.textContent = "!";
         else chk.textContent = "";
       }
 
       function showBanner(kind, text) {
         const b = $("statusBanner");
-        b.className = "status-banner show " + kind;
-        b.textContent = text;
+        b.dataset.kind = kind;
+        $("statusBannerText").textContent = text;
+        b.hidden = false;
       }
 
       function clearBanner() {
         const b = $("statusBanner");
-        b.className = "status-banner";
-        b.textContent = "";
+        b.hidden = true;
+        b.removeAttribute("data-kind");
+        $("statusBannerText").textContent = "";
       }
 
       function buildEmbedSnippet() {
-        const sitekey = $("sitekeyInput").value.trim() || "demo-sitekey";
+        const sitekey = $("sitekeyInput").value.trim() || "wordyeah-playground";
         const brandAttr = state.brand === "__default__" ? "" : `\n  data-brand="${state.brand}"`;
         const modeAttr = state.mode === "checkbox" ? "" : `\n  data-mode="${state.mode}"`;
         return `<style>
@@ -702,6 +1127,7 @@
 </style>
 <div
   class="wordyeah-challenge"
+  data-wordyeah-challenge
   data-sitekey="${sitekey}"
   data-endpoint="/_challenge/issue"
   data-lang="${state.lang}"${modeAttr}${brandAttr}
@@ -721,7 +1147,7 @@
           degrade: state.lastDegrade
         };
         const data = map[state.activeTab];
-        pre.textContent = data ? JSON.stringify(data, null, 2) : JSON.stringify({ status: "no_data_yet", tab: state.activeTab }, null, 2);
+        pre.textContent = data ? JSON.stringify(data, null, 2) : JSON.stringify({ status: "idle", tab: state.activeTab }, null, 2);
       }
 
       function renderEmbedIfActive() {
@@ -762,17 +1188,17 @@
           if (res.ok) {
             const info = await res.json();
             state.backendMode = info.mode || "proxy";
+            state.upstream = info.upstream || "";
             if (info.sitekey) {
               $("sitekeyInput").value = info.sitekey;
             }
-            $("backendModeBadge").textContent = info.mode === "mock"
-              ? "Local Mock Mode (Offline PoW)"
-              : "Connected: " + (info.upstream || "127.0.0.1:18765");
+            renderConnBadge();
+            renderEmbedIfActive();
             return;
           }
         } catch (_) {}
         state.backendMode = "standalone";
-        $("backendModeBadge").textContent = "Standalone Browser Simulation";
+        renderConnBadge();
       }
 
       async function issueChallenge(sitekey) {
@@ -836,7 +1262,9 @@
         state.busy = true;
         clearBanner();
         const c = copy[state.lang];
-        const sitekey = $("sitekeyInput").value.trim() || "demo-sitekey";
+        const sitekey = $("sitekeyInput").value.trim() || "wordyeah-playground";
+        state.statusKey = "solving";
+        renderStatusMetric();
         setWidgetState("solving", c.solving);
 
         try {
@@ -860,26 +1288,28 @@
           $("mSolveVal").textContent = solved.tookMs + " ms";
           $("mVerifyVal").textContent = rttMs + " ms";
           $("mIterVal").textContent = String(solved.iterations);
-          $("mTierVal").textContent = "T" + (issued.escalation_tier ?? 0) + " / " + (issued.provider || "altcha");
 
           if (data.success) {
+            state.statusKey = "verified";
             setWidgetState("verified", c.verified);
-            showBanner("ok", state.lang === "zh"
-              ? `核验通过 (${solved.tookMs} ms 求解，${rttMs} ms 后端确认)`
-              : `Verified (${solved.tookMs} ms solve, ${rttMs} ms server verify)`);
+            showBanner("ok", c.okBanner(solved.tookMs, rttMs));
             $("replayBtn").disabled = false;
           } else {
+            state.statusKey = "error";
             setWidgetState("error", c.error);
-            showBanner("err", "Verify rejected: " + JSON.stringify(data["error-codes"] || data.reason));
+            showBanner("err", c.errBanner(JSON.stringify(data["error-codes"] || data.reason)));
           }
-
+          renderStatusMetric();
           state.activeTab = "verify";
           updateTabButtons();
           renderOutput();
         } catch (err) {
+          state.statusKey = "error";
+          renderStatusMetric();
           setWidgetState("error", c.error);
-          state.lastVerify = { success: false, error: String(err && err.message ? err.message : err) };
-          showBanner("err", String(err && err.message ? err.message : err));
+          const msg = String(err && err.message ? err.message : err);
+          state.lastVerify = { success: false, error: msg };
+          showBanner("err", c.errBanner(msg));
           renderOutput();
         } finally {
           state.busy = false;
@@ -888,17 +1318,18 @@
 
       async function runReplayTest() {
         if (!state.lastToken || state.busy) return;
-        const sitekey = $("sitekeyInput").value.trim() || "demo-sitekey";
+        const c = copy[state.lang];
+        const sitekey = $("sitekeyInput").value.trim() || "wordyeah-playground";
         const { data, rttMs } = await verifyToken(sitekey, state.lastToken);
         state.lastVerify = data;
         $("mVerifyVal").textContent = rttMs + " ms";
         if (data.success === false) {
-          showBanner("ok", state.lang === "zh"
-            ? "重放攻击已被拒绝: " + JSON.stringify(data["error-codes"] || data.reason)
-            : "Replay rejected as expected: " + JSON.stringify(data["error-codes"] || data.reason));
+          state.statusKey = "replayed";
+          showBanner("ok", c.replayOk);
         } else {
-          showBanner("warn", "Standalone browser mode has no server replay store; run via demo/server.mjs --mock or Go server to test replay rejection.");
+          showBanner("warn", c.replayWarn);
         }
+        renderStatusMetric();
         state.activeTab = "verify";
         updateTabButtons();
         renderOutput();
@@ -907,9 +1338,11 @@
       async function runDegradeSimulation() {
         if (state.busy) return;
         const c = copy[state.lang];
-        const sitekey = $("sitekeyInput").value.trim() || "demo-sitekey";
+        const sitekey = $("sitekeyInput").value.trim() || "wordyeah-playground";
+        state.statusKey = "solving";
+        renderStatusMetric();
         setWidgetState("solving", c.solving);
-        await new Promise((r) => setTimeout(r, 350));
+        await new Promise((r) => setTimeout(r, 320));
 
         let data;
         if (state.backendMode !== "standalone") {
@@ -927,10 +1360,10 @@
         }
 
         state.lastDegrade = data;
+        state.statusKey = "degraded";
+        renderStatusMetric();
         setWidgetState("degraded", c.degraded);
-        showBanner("warn", state.lang === "zh"
-          ? "已触发 HTTP 202 降级：保留用户提交内容并转入审核队列。"
-          : "HTTP 202 degradation triggered: user content preserved and queued for moderation.");
+        showBanner("warn", c.degradeWarn);
         state.activeTab = "degrade";
         updateTabButtons();
         renderOutput();
@@ -938,7 +1371,12 @@
 
       function resetAll() {
         state.lastToken = null;
+        state.statusKey = "idle";
         $("replayBtn").disabled = true;
+        $("mSolveVal").textContent = "-";
+        $("mVerifyVal").textContent = "-";
+        $("mIterVal").textContent = "-";
+        renderStatusMetric();
         clearBanner();
         const c = copy[state.lang];
         setWidgetState("idle", state.mode === "invisible" ? c.invisibleIdle : c.idle);
@@ -1008,6 +1446,25 @@
         state.activeTab = btn.dataset.tab;
         updateTabButtons();
         renderOutput();
+      });
+
+      $("copyOutputBtn").addEventListener("click", async () => {
+        const text = $("outputPre").textContent || "";
+        try {
+          await navigator.clipboard.writeText(text);
+        } catch (_) {
+          const ta = document.createElement("textarea");
+          ta.value = text;
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          ta.remove();
+        }
+        const c = copy[state.lang];
+        $("copyBtnLabel").textContent = c.copied;
+        setTimeout(() => {
+          $("copyBtnLabel").textContent = copy[state.lang].copy;
+        }, 1400);
       });
 
       applyTheme();
