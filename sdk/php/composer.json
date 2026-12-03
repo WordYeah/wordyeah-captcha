@@ -1,0 +1,18 @@
+{
+  "name": "wordyeah/captcha-sdk",
+  "description": "Zero-dependency PHP server-side verification SDK for WordYeah Captcha",
+  "type": "library",
+  "license": "MIT",
+  "require": {
+    "php": ">=7.4",
+    "ext-json": "*"
+  },
+  "autoload": {
+    "psr-4": {
+      "WordYeah\\Captcha\\": "src/"
+    }
+  },
+  "scripts": {
+    "test": "php tests/run.php"
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "name": "@wordyeah/captcha-sdk",
+  "version": "0.1.0",
+  "description": "Zero-dependency Node.js 18+ / TypeScript ESM server-side verification SDK for WordYeah Captcha",
+  "type": "module",
+  "main": "./src/index.mjs",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.mjs"
+    }
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "license": "MIT"
+}
