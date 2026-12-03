@@ -1,0 +1,37 @@
+# WordYeah Captcha same-origin reverse proxy template for Caddy 2.
+# Public edge exposes ONLY /_challenge/{widget.js,issue,degrade}.
+# Verification and metrics endpoints return HTTP 404 on public interfaces.
+
+captcha.example.com {
+    @blocked_private path /_challenge/verify /v1/siteverify /v1/public/challenge/verify /metrics
+    respond @blocked_private 404
+
+    handle /_challenge/widget.js {
+        rewrite * /v1/public/widget.js
+        reverse_proxy 127.0.0.1:18765
+        header Cache-Control "public, max-age=3600"
+        header X-Content-Type-Options "nosniff"
+    }
+
+    handle /_challenge/issue {
+        request_body {
+            max_size 32KB
+        }
+        rewrite * /v1/public/challenge/issue
+        reverse_proxy 127.0.0.1:18765 {
+            header_up X-Real-IP {remote_host}
+        }
+        header Cache-Control "no-store"
+    }
+
+    handle /_challenge/degrade {
+        request_body {
+            max_size 32KB
+        }
+        rewrite * /v1/public/challenge/degrade
+        reverse_proxy 127.0.0.1:18765 {
+            header_up X-Real-IP {remote_host}
+        }
+        header Cache-Control "no-store"
+    }
+}

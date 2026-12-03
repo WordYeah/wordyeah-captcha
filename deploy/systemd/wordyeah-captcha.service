@@ -1,0 +1,28 @@
+[Unit]
+Description=WordYeah Captcha Self-Hosted PoW Verification Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=wordyeah
+Group=wordyeah
+EnvironmentFile=/etc/wordyeah-captcha/wordyeah-captcha.env
+ExecStart=/usr/local/bin/wordyeah-captcha
+Restart=on-failure
+RestartSec=2s
+LimitNOFILE=65536
+
+# Security hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/wordyeah-captcha
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=true
+MemoryDenyWriteExecute=true
+
+[Install]
+WantedBy=multi-user.target
