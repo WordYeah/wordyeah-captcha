@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/*"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  go-server:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Check gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Files not formatted with gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run unit and integration tests with race detector
+        run: go test -race -count=1 -coverprofile=coverage.out ./...
+
+      - name: Build static binary
+        run: |
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/wordyeah-captcha ./cmd/wordyeah-captcha
+          ls -lh bin/wordyeah-captcha
+
+  docker-build:
+    runs-on: ubuntu-latest
+    needs: go-server
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build container image
+        run: docker build -t wordyeah-captcha:ci .

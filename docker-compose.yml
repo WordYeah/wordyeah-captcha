@@ -1,0 +1,27 @@
+services:
+  wordyeah-captcha:
+    build: .
+    image: wordyeah-captcha:latest
+    ports:
+      - "8080:8080"
+    environment:
+      WORDYEAH_BIND: "0.0.0.0:8080"
+      WORDYEAH_HMAC_SECRET: "${WORDYEAH_HMAC_SECRET:-replace-with-a-32-byte-random-secret}"
+      WORDYEAH_TRUSTED_PROXIES: "${WORDYEAH_TRUSTED_PROXIES:-127.0.0.1,::1,172.16.0.0/12}"
+      WORDYEAH_STORE_PATH: "/data/replay.journal"
+      WORDYEAH_SITEKEYS_JSON: '${WORDYEAH_SITEKEYS_JSON:-[{"sitekey":"wy_demo_site","secret":"wy_demo_secret","provider":"altcha-sha256-v1","allowed_origins":["http://localhost:8080","https://example.com"],"maxnumber":50000,"difficulty":4,"ttl_seconds":300,"rate_limit_per_minute":60}]}'
+    volumes:
+      - wordyeah-data:/data
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    profiles: ["redis"]
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    restart: unless-stopped
+
+volumes:
+  wordyeah-data:

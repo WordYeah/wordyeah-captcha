@@ -1,0 +1,291 @@
+package server
+
+import (
+	"io"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/wordyeah/wordyeah-captcha/internal/adaptive"
+	"github.com/wordyeah/wordyeah-captcha/internal/config"
+	wycrypto "github.com/wordyeah/wordyeah-captcha/internal/crypto"
+	"github.com/wordyeah/wordyeah-captcha/internal/metrics"
+	"github.com/wordyeah/wordyeah-captcha/internal/store"
+	"github.com/wordyeah/wordyeah-captcha/web"
+)
+
+const maxBodyBytes = 32 * 1024
+
+// Server handles all WordYeah Captcha HTTP API routes.
+type Server struct {
+	cfg       *config.Config
+	sitekeys  map[string]config.SitekeyConfig
+	challenge *wycrypto.Service
+	store     store.ReplayStore
+	limiter   *adaptive.Limiter
+	metrics   *metrics.Registry
+	nowFunc   func() time.Time
+	mux       *http.ServeMux
+}
+
+// New constructs a configured HTTP Server.
+func New(cfg *config.Config, challengeSvc *wycrypto.Service, replayStore store.ReplayStore, limiter *adaptive.Limiter, reg *metrics.Registry) *Server {
+	if limiter == nil {
+		limiter = adaptive.NewLimiter()
+	}
+	if reg == nil {
+		reg = metrics.NewRegistry()
+	}
+	skMap := make(map[string]config.SitekeyConfig, len(cfg.Sitekeys))
+	for _, sk := range cfg.Sitekeys {
+		skMap[sk.Sitekey] = sk
+	}
+
+	s := &Server{
+		cfg:       cfg,
+		sitekeys:  skMap,
+		challenge: challengeSvc,
+		store:     replayStore,
+		limiter:   limiter,
+		metrics:   reg,
+		nowFunc:   func() time.Time { return time.Now().UTC() },
+		mux:       http.NewServeMux(),
+	}
+	s.registerRoutes()
+	return s
+}
+
+// Handler returns the root http.Handler.
+func (s *Server) Handler() http.Handler {
+	return s.mux
+}
+
+func (s *Server) registerRoutes() {
+	s.mux.HandleFunc("/healthz", s.handleHealth)
+	s.mux.HandleFunc("/readyz", s.handleReady)
+	s.mux.HandleFunc("/metrics", s.handleMetrics)
+
+	// Canonical public routes + short v1 aliases
+	s.mux.HandleFunc("/v1/public/widget.js", s.handleWidgetJS)
+	s.mux.HandleFunc("/v1/widget.js", s.handleWidgetJS)
+
+	s.mux.HandleFunc("/v1/public/challenge/issue", s.handleIssue)
+	s.mux.HandleFunc("/v1/challenge", s.handleIssue)
+
+	s.mux.HandleFunc("/v1/public/challenge/verify", s.handleVerify)
+	s.mux.HandleFunc("/v1/verify", s.handleVerify)
+	s.mux.HandleFunc("/v1/siteverify", s.handleVerify)
+
+	s.mux.HandleFunc("/v1/public/challenge/degrade", s.handleDegrade)
+	s.mux.HandleFunc("/v1/degrade", s.handleDegrade)
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":   "ok",
+		"store":    s.store.Name(),
+		"sitekeys": len(s.sitekeys),
+	})
+}
+
+func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed")
+		return
+	}
+	if err := s.store.Ping(r.Context()); err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"status":   "unready",
+			"store":    s.store.Name(),
+			"sitekeys": len(s.sitekeys),
+			"error":    "store_unavailable",
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":   "ok",
+		"store":    s.store.Name(),
+		"sitekeys": len(s.sitekeys),
+	})
+}
+
+func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed")
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodGet {
+		_, _ = io.WriteString(w, s.metrics.RenderPrometheus())
+	}
+}
+
+func (s *Server) handleWidgetJS(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed")
+		return
+	}
+	content := s.loadWidgetAsset()
+	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodGet {
+		_, _ = w.Write(content)
+	}
+}
+
+func (s *Server) loadWidgetAsset() []byte {
+	if p := strings.TrimSpace(s.cfg.WidgetPath); p != "" {
+		if data, err := os.ReadFile(p); err == nil && len(data) > 0 {
+			return data
+		}
+	}
+	if data, err := os.ReadFile("web/wordyeah-challenge.js"); err == nil && len(data) > 0 {
+		return data
+	}
+	return web.DefaultWidgetJS
+}
+
+func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodOptions {
+		s.handlePreflight(w, r)
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed")
+		return
+	}
+
+	body, status, errMsg := readLimitedJSONMap(r)
+	if errMsg != "" {
+		writeJSONError(w, status, errMsg)
+		return
+	}
+	sitekey := strings.TrimSpace(mapString(body, "sitekey"))
+	if sitekey == "" {
+		writeJSONError(w, http.StatusBadRequest, "missing_sitekey")
+		return
+	}
+
+	sk, _, errCode := s.requireSitekeyAndOrigin(r, sitekey)
+	if errCode != "" {
+		writeJSONError(w, http.StatusForbidden, errCode)
+		return
+	}
+	applyCORSHeaders(w, r, sk)
+
+	clientIP := s.cfg.ExtractClientIP(r)
+	whitelisted := s.cfg.IsWhitelistedIP(clientIP)
+	decision := s.limiter.Evaluate(
+		sk.Sitekey,
+		clientIP,
+		whitelisted,
+		sk.RateLimitPerMinute,
+		sk.MaxNumber,
+		sk.Difficulty,
+	)
+	if !decision.Allowed {
+		s.metrics.IncRateLimited()
+		w.Header().Set("Retry-After", strconv.Itoa(decision.RetryAfterSec))
+		writeJSONError(w, http.StatusTooManyRequests, "rate_limit_exceeded")
+		return
+	}
+
+	provider := sk.Provider
+	if reqProv := strings.TrimSpace(mapString(body, "provider")); reqProv != "" {
+		provider = strings.ToLower(reqProv)
+	}
+
+	issued, err := s.challenge.Issue(wycrypto.IssueParams{
+		Provider:   provider,
+		Sitekey:    sk.Sitekey,
+		MaxNumber:  decision.MaxNumber,
+		Difficulty: decision.Difficulty,
+		TTLSeconds: sk.TTLSeconds,
+		Now:        s.nowFunc(),
+	})
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "unsupported_provider")
+		return
+	}
+
+	s.metrics.IncIssued()
+	if decision.Tier > 0 {
+		s.metrics.IncEscalations()
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"challenge_id":    issued.ChallengeID,
+		"provider":        issued.Provider,
+		"escalation_tier": decision.Tier,
+		"challenge":       issued.Challenge,
+		"expires_at":      issued.ExpiresAt,
+		"degrade_policy": map[string]any{
+			"status":            "pending_moderation",
+			"timeout_ms":        5000,
+			"fallback_endpoint": "/v1/public/challenge/degrade",
+			"fallback_status":   http.StatusAccepted,
+			"fallback_action":   "pending_moderation",
+			"preserve_content":  true,
+		},
+	})
+}
+
+func (s *Server) handleDegrade(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodOptions {
+		s.handlePreflight(w, r)
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed")
+		return
+	}
+
+	body, status, errMsg := readLimitedJSONMap(r)
+	if errMsg != "" {
+		writeJSONError(w, status, errMsg)
+		return
+	}
+	sitekey := strings.TrimSpace(mapString(body, "sitekey"))
+	if sitekey == "" {
+		writeJSONError(w, http.StatusBadRequest, "missing_sitekey")
+		return
+	}
+
+	sk, _, errCode := s.requireSitekeyAndOrigin(r, sitekey)
+	if errCode != "" {
+		writeJSONError(w, http.StatusForbidden, errCode)
+		return
+	}
+	applyCORSHeaders(w, r, sk)
+
+	provider := strings.ToLower(strings.TrimSpace(mapString(body, "provider")))
+	if provider == "" {
+		provider = sk.Provider
+	}
+	scene := strings.TrimSpace(mapString(body, "scene"))
+	if scene == "" {
+		scene = "public_challenge"
+	}
+	reason := strings.TrimSpace(mapString(body, "reason"))
+	if reason == "" {
+		reason = "challenge_client_degraded"
+	}
+
+	s.metrics.IncDegraded()
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"status":           "pending_moderation",
+		"preserve_content": true,
+		"provider":         provider,
+		"scene":            scene,
+		"reason":           reason,
+		"sitekey":          sk.Sitekey,
+	})
+}

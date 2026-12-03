@@ -1,0 +1,28 @@
+# WordYeah Captcha example configuration (YAML)
+# Environment variables (WORDYEAH_*) override values defined in this file.
+
+bind: "127.0.0.1:8080"
+hmac_secret: "replace-with-a-strong-random-secret"
+hmac_previous_secrets: []
+trusted_proxies:
+  - "127.0.0.1"
+  - "::1"
+ip_whitelist:
+  - "127.0.0.1"
+store_path: ""
+redis_addr: ""
+redis_db: 0
+widget_path: ""
+
+sitekeys:
+  - sitekey: "wy_example_site"
+    secret: "wy_example_secret"
+    enabled: true
+    provider: "altcha-sha256-v1"
+    allowed_origins:
+      - "https://example.com"
+      - "*.example.org"
+    maxnumber: 50000
+    difficulty: 4
+    ttl_seconds: 300
+    rate_limit_per_minute: 60

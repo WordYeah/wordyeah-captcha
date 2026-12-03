@@ -1,0 +1,141 @@
+package config
+
+import (
+	"net/http"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestLoadYAMLAndEnvOverride(t *testing.T) {
+	dir := t.TempDir()
+	yamlPath := filepath.Join(dir, "config.yaml")
+	yamlContent := `
+bind: "127.0.0.1:9090"
+hmac_secret: "yaml-secret"
+hmac_previous_secrets:
+  - "old-key-1"
+  - "old-key-2"
+trusted_proxies:
+  - "127.0.0.1"
+  - "10.0.0.0/8"
+ip_whitelist:
+  - "203.0.113.5"
+  - "198.51.100.0/24"
+sitekeys:
+  - sitekey: "sk_one"
+    secret: "sec_one"
+    provider: "cap-sha256-v1"
+    allowed_origins:
+      - "https://example.com"
+      - "*.example.org"
+    maxnumber: 80000
+    difficulty: 5
+    ttl_seconds: 180
+    rate_limit_per_minute: 30
+`
+	if err := os.WriteFile(yamlPath, []byte(yamlContent), 0o600); err != nil {
+		t.Fatalf("write yaml: %v", err)
+	}
+
+	t.Setenv("WORDYEAH_BIND", "127.0.0.1:8181")
+	t.Setenv("WORDYEAH_HMAC_SECRET", "env-override-secret")
+
+	cfg, err := Load(yamlPath)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if cfg.Bind != "127.0.0.1:8181" {
+		t.Fatalf("expected env bind override, got %q", cfg.Bind)
+	}
+	if cfg.HMACSecret != "env-override-secret" {
+		t.Fatalf("expected env hmac override, got %q", cfg.HMACSecret)
+	}
+	if len(cfg.HMACPreviousSecrets) != 2 || cfg.HMACPreviousSecrets[0] != "old-key-1" {
+		t.Fatalf("unexpected previous secrets: %#v", cfg.HMACPreviousSecrets)
+	}
+	if len(cfg.Sitekeys) != 1 || cfg.Sitekeys[0].Sitekey != "sk_one" || cfg.Sitekeys[0].Difficulty != 5 {
+		t.Fatalf("unexpected sitekeys: %#v", cfg.Sitekeys)
+	}
+	if !cfg.IsWhitelistedIP(netip.MustParseAddr("198.51.100.42")) {
+		t.Fatalf("expected 198.51.100.42 to be whitelisted")
+	}
+	if cfg.IsWhitelistedIP(netip.MustParseAddr("192.0.2.1")) {
+		t.Fatalf("did not expect 192.0.2.1 to be whitelisted")
+	}
+}
+
+func TestIsOriginAllowedStrict(t *testing.T) {
+	sk := SitekeyConfig{
+		Sitekey: "sk_test",
+		Secret:  "sec_test",
+		AllowedOrigins: []string{
+			"https://example.com",
+			"*.example.org",
+			"app.test.local",
+		},
+	}
+
+	cases := []struct {
+		name    string
+		origin  string
+		referer string
+		want    bool
+	}{
+		{"exact origin", "https://example.com", "", true},
+		{"wrong scheme", "http://example.com", "", false},
+		{"wildcard subdomain", "https://sub.example.org", "", true},
+		{"deep wildcard subdomain", "https://a.b.example.org", "", true},
+		{"wildcard apex rejected", "https://example.org", "", false},
+		{"prefix spoof rejected", "https://evilexample.org", "", false},
+		{"suffix spoof rejected", "https://example.com.evil.net", "", false},
+		{"userinfo spoof rejected", "https://example.com@evil.net", "", false},
+		{"userinfo spoof with path", "https://example.com@evil.net/login", "", false},
+		{"null origin rejected", "null", "", false},
+		{"exact host via referer", "", "https://app.test.local/form", true},
+		{"empty origin and referer", "", "", false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, _ := IsOriginAllowed(sk, tc.origin, tc.referer)
+			if got != tc.want {
+				t.Fatalf("IsOriginAllowed(%q, %q) = %v, want %v", tc.origin, tc.referer, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestExtractClientIPTrustedProxies(t *testing.T) {
+	cfg := &Config{
+		TrustedProxies: []string{"127.0.0.1", "::1", "10.0.0.0/8"},
+	}
+	if err := cfg.Finalize(); err != nil {
+		t.Fatalf("Finalize: %v", err)
+	}
+
+	// Untrusted peer: ignore spoofed X-Forwarded-For.
+	reqUntrusted, _ := http.NewRequest(http.MethodPost, "/v1/public/challenge/issue", nil)
+	reqUntrusted.RemoteAddr = "198.51.100.9:54321"
+	reqUntrusted.Header.Set("X-Forwarded-For", "203.0.113.10")
+	if got := cfg.ExtractClientIP(reqUntrusted); got != netip.MustParseAddr("198.51.100.9") {
+		t.Fatalf("untrusted peer used XFF: got %v", got)
+	}
+
+	// Trusted peer: use first hop of X-Forwarded-For.
+	reqTrusted, _ := http.NewRequest(http.MethodPost, "/v1/public/challenge/issue", nil)
+	reqTrusted.RemoteAddr = "10.1.2.3:44321"
+	reqTrusted.Header.Set("X-Forwarded-For", "203.0.113.10, 10.1.2.3")
+	if got := cfg.ExtractClientIP(reqTrusted); got != netip.MustParseAddr("203.0.113.10") {
+		t.Fatalf("trusted peer did not use first XFF hop: got %v", got)
+	}
+
+	// Trusted peer with X-Real-IP fallback.
+	reqXRI, _ := http.NewRequest(http.MethodPost, "/v1/public/challenge/issue", nil)
+	reqXRI.RemoteAddr = "127.0.0.1:44321"
+	reqXRI.Header.Set("X-Real-IP", "2001:db8::42")
+	if got := cfg.ExtractClientIP(reqXRI); got != netip.MustParseAddr("2001:db8::42") {
+		t.Fatalf("trusted peer did not use X-Real-IP: got %v", got)
+	}
+}
