@@ -11,10 +11,11 @@ import (
 func parseYAMLConfig(src string, cfg *Config) error {
 	lines := strings.Split(src, "\n")
 	var (
-		section    string
-		subList    string
-		currentSK  *SitekeyConfig
-		inSitekeys bool
+		section        string
+		subList        string
+		currentSK      *SitekeyConfig
+		inSitekeys     bool
+		inControlPlane bool
 	)
 
 	flushSK := func() {
@@ -35,6 +36,7 @@ func parseYAMLConfig(src string, cfg *Config) error {
 		if indent == 0 {
 			flushSK()
 			inSitekeys = false
+			inControlPlane = false
 			subList = ""
 			section = ""
 
@@ -82,10 +84,19 @@ func parseYAMLConfig(src string, cfg *Config) error {
 					cfg.IPWhitelist = nil
 					section = key
 				}
+			case "control_plane":
+				inControlPlane = true
 			case "sitekeys":
 				inSitekeys = true
 			default:
 				return fmt.Errorf("yaml line %d: unknown top-level key %q", lineNo+1, key)
+			}
+			continue
+		}
+
+		if inControlPlane {
+			if err := applyControlPlaneKV(&cfg.ControlPlane, trimmed, lineNo+1); err != nil {
+				return err
 			}
 			continue
 		}
@@ -157,6 +168,30 @@ func parseYAMLConfig(src string, cfg *Config) error {
 	return nil
 }
 
+func applyControlPlaneKV(cp *ControlPlaneConfig, line string, lineNo int) error {
+	key, val, ok := splitYAMLKV(line)
+	if !ok {
+		return fmt.Errorf("yaml line %d: expected key: value", lineNo)
+	}
+	switch key {
+	case "url":
+		cp.URL = unquoteYAML(val)
+	case "token":
+		cp.Token = unquoteYAML(val)
+	case "hmac_secret":
+		cp.HMACSecret = unquoteYAML(val)
+	case "node_id":
+		cp.NodeID = unquoteYAML(val)
+	case "sync_interval":
+		cp.SyncInterval = unquoteYAML(val)
+	case "cache_path":
+		cp.CachePath = unquoteYAML(val)
+	default:
+		return fmt.Errorf("yaml line %d: unknown control_plane key %q", lineNo, key)
+	}
+	return nil
+}
+
 func applySitekeyKV(sk *SitekeyConfig, line string, subList *string, lineNo int) error {
 	key, val, ok := splitYAMLKV(line)
 	if !ok {
@@ -167,8 +202,16 @@ func applySitekeyKV(sk *SitekeyConfig, line string, subList *string, lineNo int)
 		sk.Sitekey = unquoteYAML(val)
 	case "secret":
 		sk.Secret = unquoteYAML(val)
+	case "previous_secret":
+		sk.PreviousSecret = unquoteYAML(val)
+	case "previous_secret_expires_at":
+		sk.PreviousSecretExpiresAt = unquoteYAML(val)
 	case "provider":
 		sk.Provider = unquoteYAML(val)
+	case "plan":
+		sk.Plan = unquoteYAML(val)
+	case "suspend_reason":
+		sk.SuspendReason = unquoteYAML(val)
 	case "primary_hostname":
 		sk.PrimaryHostname = unquoteYAML(val)
 	case "enabled":
@@ -177,6 +220,24 @@ func applySitekeyKV(sk *SitekeyConfig, line string, subList *string, lineNo int)
 			return fmt.Errorf("yaml line %d: invalid enabled bool", lineNo)
 		}
 		sk.Enabled = &b
+	case "suspended":
+		b, err := strconv.ParseBool(unquoteYAML(val))
+		if err != nil {
+			return fmt.Errorf("yaml line %d: invalid suspended bool", lineNo)
+		}
+		sk.Suspended = b
+	case "white_label_allowed":
+		b, err := strconv.ParseBool(unquoteYAML(val))
+		if err != nil {
+			return fmt.Errorf("yaml line %d: invalid white_label_allowed bool", lineNo)
+		}
+		sk.WhiteLabelAllowed = b
+	case "grace_escalated":
+		b, err := strconv.ParseBool(unquoteYAML(val))
+		if err != nil {
+			return fmt.Errorf("yaml line %d: invalid grace_escalated bool", lineNo)
+		}
+		sk.GraceEscalated = b
 	case "maxnumber":
 		n, err := strconv.Atoi(unquoteYAML(val))
 		if err != nil {

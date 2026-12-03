@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -23,16 +24,23 @@ const (
 
 // SitekeyConfig holds per-sitekey settings.
 type SitekeyConfig struct {
-	Sitekey            string   `json:"sitekey"`
-	Secret             string   `json:"secret"`
-	Enabled            *bool    `json:"enabled,omitempty"`
-	Provider           string   `json:"provider,omitempty"`
-	AllowedOrigins     []string `json:"allowed_origins,omitempty"`
-	MaxNumber          int      `json:"maxnumber,omitempty"`
-	Difficulty         int      `json:"difficulty,omitempty"`
-	TTLSeconds         int      `json:"ttl_seconds,omitempty"`
-	RateLimitPerMinute int      `json:"rate_limit_per_minute,omitempty"`
-	PrimaryHostname    string   `json:"primary_hostname,omitempty"`
+	Sitekey                 string   `json:"sitekey"`
+	Secret                  string   `json:"secret"`
+	PreviousSecret          string   `json:"previous_secret,omitempty"`
+	PreviousSecretExpiresAt string   `json:"previous_secret_expires_at,omitempty"`
+	Enabled                 *bool    `json:"enabled,omitempty"`
+	Suspended               bool     `json:"suspended,omitempty"`
+	SuspendReason           string   `json:"suspend_reason,omitempty"`
+	Plan                    string   `json:"plan,omitempty"`
+	Provider                string   `json:"provider,omitempty"`
+	AllowedOrigins          []string `json:"allowed_origins,omitempty"`
+	MaxNumber               int      `json:"maxnumber,omitempty"`
+	Difficulty              int      `json:"difficulty,omitempty"`
+	TTLSeconds              int      `json:"ttl_seconds,omitempty"`
+	RateLimitPerMinute      int      `json:"rate_limit_per_minute,omitempty"`
+	WhiteLabelAllowed       bool     `json:"white_label_allowed,omitempty"`
+	GraceEscalated          bool     `json:"grace_escalated,omitempty"`
+	PrimaryHostname         string   `json:"primary_hostname,omitempty"`
 }
 
 // IsEnabled reports whether this sitekey is active (defaults to true).
@@ -43,19 +51,39 @@ func (s SitekeyConfig) IsEnabled() bool {
 	return *s.Enabled
 }
 
+// PreviousSecretValidAt reports whether PreviousSecret is configured and not expired at now.
+func (s SitekeyConfig) PreviousSecretValidAt(now time.Time) bool {
+	if strings.TrimSpace(s.PreviousSecret) == "" {
+		return false
+	}
+	raw := strings.TrimSpace(s.PreviousSecretExpiresAt)
+	if raw == "" {
+		return true
+	}
+	exp, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		exp, err = time.Parse(time.RFC3339Nano, raw)
+		if err != nil {
+			return false
+		}
+	}
+	return !now.UTC().After(exp.UTC())
+}
+
 // Config is the complete runtime configuration for the server.
 type Config struct {
-	Bind                string          `json:"bind"`
-	HMACSecret          string          `json:"hmac_secret"`
-	HMACPreviousSecrets []string        `json:"hmac_previous_secrets"`
-	TrustedProxies      []string        `json:"trusted_proxies"`
-	IPWhitelist         []string        `json:"ip_whitelist"`
-	StorePath           string          `json:"store_path"`
-	RedisAddr           string          `json:"redis_addr"`
-	RedisPassword       string          `json:"redis_password"`
-	RedisDB             int             `json:"redis_db"`
-	WidgetPath          string          `json:"widget_path"`
-	Sitekeys            []SitekeyConfig `json:"sitekeys"`
+	Bind                string             `json:"bind"`
+	HMACSecret          string             `json:"hmac_secret"`
+	HMACPreviousSecrets []string           `json:"hmac_previous_secrets"`
+	TrustedProxies      []string           `json:"trusted_proxies"`
+	IPWhitelist         []string           `json:"ip_whitelist"`
+	StorePath           string             `json:"store_path"`
+	RedisAddr           string             `json:"redis_addr"`
+	RedisPassword       string             `json:"redis_password"`
+	RedisDB             int                `json:"redis_db"`
+	WidgetPath          string             `json:"widget_path"`
+	ControlPlane        ControlPlaneConfig `json:"control_plane"`
+	Sitekeys            []SitekeyConfig    `json:"sitekeys"`
 
 	trustedNets []netip.Prefix
 	whitelisted []netip.Prefix
@@ -112,6 +140,7 @@ func Load(configPath string) (*Config, error) {
 	if v := strings.TrimSpace(os.Getenv("WORDYEAH_WIDGET_PATH")); v != "" {
 		cfg.WidgetPath = v
 	}
+	applyControlPlaneEnv(&cfg.ControlPlane)
 
 	if sitekeysFile := strings.TrimSpace(os.Getenv("WORDYEAH_SITEKEYS_FILE")); sitekeysFile != "" {
 		sks, err := loadSitekeysFile(sitekeysFile)
@@ -140,20 +169,32 @@ func (c *Config) Finalize() error {
 		c.Bind = DefaultBindAddr
 	}
 	var err error
-	c.trustedNets, err = parsePrefixes(c.TrustedProxies)
+	c.trustedNets, err = ParsePrefixes(c.TrustedProxies)
 	if err != nil {
 		return fmt.Errorf("invalid trusted_proxies: %w", err)
 	}
-	c.whitelisted, err = parsePrefixes(c.IPWhitelist)
+	c.whitelisted, err = ParsePrefixes(c.IPWhitelist)
 	if err != nil {
 		return fmt.Errorf("invalid ip_whitelist: %w", err)
 	}
+	if err := c.ControlPlane.finalize(); err != nil {
+		return err
+	}
 
-	seen := make(map[string]struct{}, len(c.Sitekeys))
-	for i := range c.Sitekeys {
-		sk := &c.Sitekeys[i]
+	return NormalizeSitekeys(c.Sitekeys)
+}
+
+// NormalizeSitekeys validates and fills default values for a slice of sitekeys in place.
+func NormalizeSitekeys(sitekeys []SitekeyConfig) error {
+	seen := make(map[string]struct{}, len(sitekeys))
+	for i := range sitekeys {
+		sk := &sitekeys[i]
 		sk.Sitekey = strings.TrimSpace(sk.Sitekey)
 		sk.Secret = strings.TrimSpace(sk.Secret)
+		sk.PreviousSecret = strings.TrimSpace(sk.PreviousSecret)
+		sk.PreviousSecretExpiresAt = strings.TrimSpace(sk.PreviousSecretExpiresAt)
+		sk.SuspendReason = strings.TrimSpace(sk.SuspendReason)
+		sk.Plan = strings.TrimSpace(sk.Plan)
 		if sk.Sitekey == "" {
 			return errors.New("sitekey entry missing sitekey field")
 		}
@@ -254,7 +295,8 @@ func splitCSV(s string) []string {
 	return out
 }
 
-func parsePrefixes(entries []string) ([]netip.Prefix, error) {
+// ParsePrefixes parses IP addresses and CIDR blocks into normalized netip.Prefix entries.
+func ParsePrefixes(entries []string) ([]netip.Prefix, error) {
 	out := make([]netip.Prefix, 0, len(entries))
 	for _, item := range entries {
 		item = strings.TrimSpace(item)

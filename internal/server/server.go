@@ -6,10 +6,12 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/wordyeah/wordyeah-captcha/internal/adaptive"
 	"github.com/wordyeah/wordyeah-captcha/internal/config"
+	"github.com/wordyeah/wordyeah-captcha/internal/controlplane"
 	wycrypto "github.com/wordyeah/wordyeah-captcha/internal/crypto"
 	"github.com/wordyeah/wordyeah-captcha/internal/metrics"
 	"github.com/wordyeah/wordyeah-captcha/internal/store"
@@ -18,10 +20,25 @@ import (
 
 const maxBodyBytes = 32 * 1024
 
+// UsageRecorder captures privacy-preserving per-sitekey minute integer counters.
+type UsageRecorder interface {
+	RecordIssued(sitekey string, now time.Time)
+	RecordVerified(sitekey string, now time.Time)
+	RecordRejected(sitekey string, now time.Time)
+	RecordDegraded(sitekey string, now time.Time)
+	RecordRateLimited(sitekey string, now time.Time)
+	RecordEscalated(sitekey string, now time.Time)
+}
+
+type usageHolder struct {
+	rec UsageRecorder
+}
+
 // Server handles all WordYeah Captcha HTTP API routes.
 type Server struct {
 	cfg       *config.Config
-	sitekeys  map[string]config.SitekeyConfig
+	runtime   atomic.Pointer[controlplane.RuntimeState]
+	usage     atomic.Pointer[usageHolder]
 	challenge *wycrypto.Service
 	store     store.ReplayStore
 	limiter   *adaptive.Limiter
@@ -38,14 +55,9 @@ func New(cfg *config.Config, challengeSvc *wycrypto.Service, replayStore store.R
 	if reg == nil {
 		reg = metrics.NewRegistry()
 	}
-	skMap := make(map[string]config.SitekeyConfig, len(cfg.Sitekeys))
-	for _, sk := range cfg.Sitekeys {
-		skMap[sk.Sitekey] = sk
-	}
 
 	s := &Server{
 		cfg:       cfg,
-		sitekeys:  skMap,
 		challenge: challengeSvc,
 		store:     replayStore,
 		limiter:   limiter,
@@ -53,8 +65,47 @@ func New(cfg *config.Config, challengeSvc *wycrypto.Service, replayStore store.R
 		nowFunc:   func() time.Time { return time.Now().UTC() },
 		mux:       http.NewServeMux(),
 	}
+	s.runtime.Store(controlplane.NewStaticState(cfg.Sitekeys))
 	s.registerRoutes()
 	return s
+}
+
+// SetRuntimeState atomically replaces the active sitekey and blocklist snapshot.
+func (s *Server) SetRuntimeState(st *controlplane.RuntimeState) {
+	if st == nil {
+		return
+	}
+	s.runtime.Store(st)
+}
+
+// RuntimeState returns the currently active immutable RuntimeState.
+func (s *Server) RuntimeState() *controlplane.RuntimeState {
+	return s.loadRuntime()
+}
+
+// SetUsageRecorder attaches an optional minute-level usage aggregator.
+func (s *Server) SetUsageRecorder(rec UsageRecorder) {
+	if rec == nil {
+		s.usage.Store(nil)
+		return
+	}
+	s.usage.Store(&usageHolder{rec: rec})
+}
+
+func (s *Server) loadRuntime() *controlplane.RuntimeState {
+	st := s.runtime.Load()
+	if st == nil {
+		return &controlplane.RuntimeState{Sitekeys: map[string]config.SitekeyConfig{}}
+	}
+	return st
+}
+
+func (s *Server) getUsage() UsageRecorder {
+	h := s.usage.Load()
+	if h == nil {
+		return nil
+	}
+	return h.rec
 }
 
 // Handler returns the root http.Handler.
@@ -90,7 +141,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":   "ok",
 		"store":    s.store.Name(),
-		"sitekeys": len(s.sitekeys),
+		"sitekeys": len(s.loadRuntime().Sitekeys),
 	})
 }
 
@@ -103,7 +154,7 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
 			"status":   "unready",
 			"store":    s.store.Name(),
-			"sitekeys": len(s.sitekeys),
+			"sitekeys": len(s.loadRuntime().Sitekeys),
 			"error":    "store_unavailable",
 		})
 		return
@@ -111,7 +162,7 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":   "ok",
 		"store":    s.store.Name(),
-		"sitekeys": len(s.sitekeys),
+		"sitekeys": len(s.loadRuntime().Sitekeys),
 	})
 }
 
@@ -174,13 +225,18 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sk, _, errCode := s.requireSitekeyAndOrigin(r, sitekey)
+	sk, _, errCode, isPolicyErr := s.requireSitekeyAndOrigin(r, sitekey)
 	if errCode != "" {
-		writeJSONError(w, http.StatusForbidden, errCode)
+		if isPolicyErr {
+			writePolicyJSONError(w, http.StatusForbidden, errCode)
+		} else {
+			writeJSONError(w, http.StatusForbidden, errCode)
+		}
 		return
 	}
 	applyCORSHeaders(w, r, sk)
 
+	now := s.nowFunc()
 	clientIP := s.cfg.ExtractClientIP(r)
 	whitelisted := s.cfg.IsWhitelistedIP(clientIP)
 	decision := s.limiter.Evaluate(
@@ -193,6 +249,9 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 	)
 	if !decision.Allowed {
 		s.metrics.IncRateLimited()
+		if rec := s.getUsage(); rec != nil {
+			rec.RecordRateLimited(sk.Sitekey, now)
+		}
 		w.Header().Set("Retry-After", strconv.Itoa(decision.RetryAfterSec))
 		writeJSONError(w, http.StatusTooManyRequests, "rate_limit_exceeded")
 		return
@@ -209,7 +268,7 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 		MaxNumber:  decision.MaxNumber,
 		Difficulty: decision.Difficulty,
 		TTLSeconds: sk.TTLSeconds,
-		Now:        s.nowFunc(),
+		Now:        now,
 	})
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, "unsupported_provider")
@@ -217,8 +276,14 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.metrics.IncIssued()
+	if rec := s.getUsage(); rec != nil {
+		rec.RecordIssued(sk.Sitekey, now)
+	}
 	if decision.Tier > 0 {
 		s.metrics.IncEscalations()
+		if rec := s.getUsage(); rec != nil {
+			rec.RecordEscalated(sk.Sitekey, now)
+		}
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -259,9 +324,13 @@ func (s *Server) handleDegrade(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sk, _, errCode := s.requireSitekeyAndOrigin(r, sitekey)
+	sk, _, errCode, isPolicyErr := s.requireSitekeyAndOrigin(r, sitekey)
 	if errCode != "" {
-		writeJSONError(w, http.StatusForbidden, errCode)
+		if isPolicyErr {
+			writePolicyJSONError(w, http.StatusForbidden, errCode)
+		} else {
+			writeJSONError(w, http.StatusForbidden, errCode)
+		}
 		return
 	}
 	applyCORSHeaders(w, r, sk)
@@ -280,6 +349,9 @@ func (s *Server) handleDegrade(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.metrics.IncDegraded()
+	if rec := s.getUsage(); rec != nil {
+		rec.RecordDegraded(sk.Sitekey, s.nowFunc())
+	}
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"status":           "pending_moderation",
 		"preserve_content": true,

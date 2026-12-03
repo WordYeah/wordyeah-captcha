@@ -36,20 +36,38 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	now := s.nowFunc()
 	secret := strings.TrimSpace(mapString(body, "secret"))
 	sitekeyOpt := strings.TrimSpace(mapString(body, "sitekey"))
 
-	sk, ok := s.verifySecret(secret, sitekeyOpt)
+	sk, ok := s.verifySecret(secret, sitekeyOpt, now)
 	if !ok {
 		s.metrics.IncRejected()
-		writeJSON(w, http.StatusOK, buildVerifyResponse(false, "invalid_input_secret", "", "", "", s.nowFunc(), []string{"invalid-input-secret"}))
+		if sitekeyOpt != "" {
+			if rec := s.getUsage(); rec != nil {
+				rec.RecordRejected(sitekeyOpt, now)
+			}
+		}
+		writeJSON(w, http.StatusOK, buildVerifyResponse(false, "invalid_input_secret", "", "", "", now, []string{"invalid-input-secret"}))
+		return
+	}
+
+	if sk.Suspended {
+		s.metrics.IncRejected()
+		if rec := s.getUsage(); rec != nil {
+			rec.RecordRejected(sk.Sitekey, now)
+		}
+		writeJSON(w, http.StatusOK, buildVerifyResponse(false, "sitekey_suspended", "", sk.Provider, sk.PrimaryHostname, now, []string{"sitekey-suspended"}))
 		return
 	}
 
 	rawToken := extractVerifyToken(body)
 	if rawToken == nil {
 		s.metrics.IncRejected()
-		writeJSON(w, http.StatusOK, buildVerifyResponse(false, "missing_input_response", "", sk.Provider, sk.PrimaryHostname, s.nowFunc(), []string{"missing-input-response"}))
+		if rec := s.getUsage(); rec != nil {
+			rec.RecordRejected(sk.Sitekey, now)
+		}
+		writeJSON(w, http.StatusOK, buildVerifyResponse(false, "missing_input_response", "", sk.Provider, sk.PrimaryHostname, now, []string{"missing-input-response"}))
 		return
 	}
 
@@ -58,10 +76,12 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 		requestedProvider = sk.Provider
 	}
 
-	now := s.nowFunc()
 	res := s.challenge.VerifyPayload(rawToken, requestedProvider, sk.Sitekey, now)
 	if !res.Valid {
 		s.metrics.IncRejected()
+		if rec := s.getUsage(); rec != nil {
+			rec.RecordRejected(sk.Sitekey, now)
+		}
 		code := reasonToErrorCode[res.Reason]
 		if code == "" {
 			code = "invalid-input-response"
@@ -81,29 +101,39 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 	consumed, err := s.store.Consume(r.Context(), res.ReplayKey, ttl)
 	if err != nil {
 		s.metrics.IncRejected()
+		if rec := s.getUsage(); rec != nil {
+			rec.RecordRejected(sk.Sitekey, now)
+		}
 		writeJSON(w, http.StatusOK, buildVerifyResponse(false, "internal_store_error", res.ChallengeID, res.Provider, sk.PrimaryHostname, now, []string{"internal-error"}))
 		return
 	}
 	if !consumed {
 		s.metrics.IncRejected()
+		if rec := s.getUsage(); rec != nil {
+			rec.RecordRejected(sk.Sitekey, now)
+		}
 		writeJSON(w, http.StatusOK, buildVerifyResponse(false, "challenge_replayed_or_unknown", res.ChallengeID, res.Provider, sk.PrimaryHostname, now, []string{"timeout-or-duplicate"}))
 		return
 	}
 
 	s.metrics.IncVerified()
+	if rec := s.getUsage(); rec != nil {
+		rec.RecordVerified(sk.Sitekey, now)
+	}
 	writeJSON(w, http.StatusOK, buildVerifyResponse(true, "verified", res.ChallengeID, res.Provider, sk.PrimaryHostname, now, nil))
 }
 
-func (s *Server) verifySecret(secret, sitekeyOpt string) (config.SitekeyConfig, bool) {
+func (s *Server) verifySecret(secret, sitekeyOpt string, now time.Time) (config.SitekeyConfig, bool) {
 	if secret == "" {
 		return config.SitekeyConfig{}, false
 	}
+	st := s.loadRuntime()
 	if sitekeyOpt != "" {
-		sk, ok := s.sitekeys[sitekeyOpt]
+		sk, ok := st.Sitekeys[sitekeyOpt]
 		if !ok || !sk.IsEnabled() {
 			return config.SitekeyConfig{}, false
 		}
-		if wycrypto.ConstantTimeEqual(sk.Secret, secret) {
+		if matchSitekeySecret(sk, secret, now) {
 			return sk, true
 		}
 		return config.SitekeyConfig{}, false
@@ -112,16 +142,25 @@ func (s *Server) verifySecret(secret, sitekeyOpt string) (config.SitekeyConfig, 
 	// Constant-time scan across all enabled sitekeys to avoid timing side-channels.
 	var matched config.SitekeyConfig
 	found := false
-	for _, sk := range s.sitekeys {
+	for _, sk := range st.Sitekeys {
 		if !sk.IsEnabled() {
 			continue
 		}
-		if wycrypto.ConstantTimeEqual(sk.Secret, secret) {
+		if matchSitekeySecret(sk, secret, now) {
 			matched = sk
 			found = true
 		}
 	}
 	return matched, found
+}
+
+func matchSitekeySecret(sk config.SitekeyConfig, candidate string, now time.Time) bool {
+	primaryMatch := wycrypto.ConstantTimeEqual(sk.Secret, candidate)
+	prevMatch := false
+	if sk.PreviousSecretValidAt(now) {
+		prevMatch = wycrypto.ConstantTimeEqual(sk.PreviousSecret, candidate)
+	}
+	return primaryMatch || prevMatch
 }
 
 func readVerifyPayload(r *http.Request) (map[string]any, int, string) {

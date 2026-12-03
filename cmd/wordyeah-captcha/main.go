@@ -14,6 +14,7 @@ import (
 
 	"github.com/wordyeah/wordyeah-captcha/internal/adaptive"
 	"github.com/wordyeah/wordyeah-captcha/internal/config"
+	"github.com/wordyeah/wordyeah-captcha/internal/controlplane"
 	wycrypto "github.com/wordyeah/wordyeah-captcha/internal/crypto"
 	"github.com/wordyeah/wordyeah-captcha/internal/metrics"
 	"github.com/wordyeah/wordyeah-captcha/internal/server"
@@ -65,6 +66,32 @@ func main() {
 	reg := metrics.NewRegistry()
 	srv := server.New(cfg, challengeSvc, replayStore, limiter, reg)
 
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	defer bgCancel()
+
+	var usageAgg *controlplane.UsageAggregator
+	if cfg.ControlPlane.Enabled() {
+		syncer, err := controlplane.NewSyncer(cfg.ControlPlane, srv.SetRuntimeState)
+		if err != nil {
+			log.Fatalf("wordyeah-captcha: control-plane init error: %v", err)
+		}
+		if st, err := syncer.LoadCache(); err == nil && st != nil {
+			log.Printf("wordyeah-captcha: restored control-plane cache (revision=%d, sitekeys=%d)", st.Revision, len(st.Sitekeys))
+		} else if err != nil && !os.IsNotExist(err) {
+			log.Printf("wordyeah-captcha: control-plane cache load warning: %v", err)
+		}
+		initCtx, initCancel := context.WithTimeout(bgCtx, 5*time.Second)
+		if err := syncer.SyncOnce(initCtx); err != nil {
+			log.Printf("wordyeah-captcha: initial control-plane sync failed (serving cached/static state): %v", err)
+		}
+		initCancel()
+		syncer.Start(bgCtx)
+
+		usageAgg = controlplane.NewUsageAggregator(cfg.ControlPlane)
+		srv.SetUsageRecorder(usageAgg)
+		usageAgg.Start(bgCtx)
+	}
+
 	httpServer := &http.Server{
 		Addr:              cfg.Bind,
 		Handler:           srv.Handler(),
@@ -76,7 +103,7 @@ func main() {
 
 	errCh := make(chan error, 1)
 	go func() {
-		log.Printf("wordyeah-captcha listening on %s (store=%s, sitekeys=%d)", cfg.Bind, replayStore.Name(), len(cfg.Sitekeys))
+		log.Printf("wordyeah-captcha listening on %s (store=%s, sitekeys=%d)", cfg.Bind, replayStore.Name(), len(srv.RuntimeState().Sitekeys))
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			errCh <- err
 		}
@@ -90,10 +117,18 @@ func main() {
 		log.Fatalf("wordyeah-captcha: server failed: %v", err)
 	case sig := <-sigCh:
 		log.Printf("wordyeah-captcha: received %s, shutting down", sig)
+		bgCancel()
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := httpServer.Shutdown(ctx); err != nil {
 			log.Printf("wordyeah-captcha: graceful shutdown error: %v", err)
+		}
+		if usageAgg != nil {
+			flushCtx, flushCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			if err := usageAgg.FlushOnce(flushCtx); err != nil {
+				log.Printf("wordyeah-captcha: final usage flush warning: %v", err)
+			}
+			flushCancel()
 		}
 	}
 }

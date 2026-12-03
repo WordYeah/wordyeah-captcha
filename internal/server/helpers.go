@@ -16,8 +16,13 @@ func (s *Server) handlePreflight(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
-	for _, sk := range s.sitekeys {
-		if !sk.IsEnabled() {
+	st := s.loadRuntime()
+	if st.IsOriginBlocked(origin, "") || st.IsCIDRBlocked(s.cfg.ExtractClientIP(r)) {
+		writePolicyJSONError(w, http.StatusForbidden, "origin_blocked")
+		return
+	}
+	for _, sk := range st.Sitekeys {
+		if !sk.IsEnabled() || sk.Suspended {
 			continue
 		}
 		if allowed, _ := config.IsOriginAllowed(sk, origin, ""); allowed {
@@ -30,16 +35,26 @@ func (s *Server) handlePreflight(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusForbidden)
 }
 
-func (s *Server) requireSitekeyAndOrigin(r *http.Request, sitekey string) (config.SitekeyConfig, string, string) {
-	sk, ok := s.sitekeys[sitekey]
+func (s *Server) requireSitekeyAndOrigin(r *http.Request, sitekey string) (config.SitekeyConfig, string, string, bool) {
+	st := s.loadRuntime()
+	sk, ok := st.Sitekeys[sitekey]
 	if !ok || !sk.IsEnabled() {
-		return config.SitekeyConfig{}, "", "invalid_or_disabled_sitekey"
+		return config.SitekeyConfig{}, "", "invalid_or_disabled_sitekey", false
+	}
+	if sk.Suspended {
+		return config.SitekeyConfig{}, "", "sitekey_suspended", true
+	}
+	if st.IsOriginBlocked(r.Header.Get("Origin"), r.Header.Get("Referer")) {
+		return config.SitekeyConfig{}, "", "origin_blocked", true
+	}
+	if st.IsCIDRBlocked(s.cfg.ExtractClientIP(r)) {
+		return config.SitekeyConfig{}, "", "origin_blocked", true
 	}
 	allowed, host := config.IsOriginAllowed(sk, r.Header.Get("Origin"), r.Header.Get("Referer"))
 	if !allowed {
-		return config.SitekeyConfig{}, "", "origin_not_allowed"
+		return config.SitekeyConfig{}, "", "origin_not_allowed", false
 	}
-	return sk, host, ""
+	return sk, host, "", false
 }
 
 func applyCORSHeaders(w http.ResponseWriter, r *http.Request, sk config.SitekeyConfig) {
@@ -118,4 +133,8 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 
 func writeJSONError(w http.ResponseWriter, status int, detail string) {
 	writeJSON(w, status, map[string]any{"detail": detail})
+}
+
+func writePolicyJSONError(w http.ResponseWriter, status int, code string) {
+	writeJSON(w, status, map[string]any{"error": code, "detail": code})
 }

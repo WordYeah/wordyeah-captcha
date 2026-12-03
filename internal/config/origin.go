@@ -84,6 +84,30 @@ func parseIPString(s string) netip.Addr {
 	return addr.Unmap()
 }
 
+// IsOriginBlocked reports whether either Origin or Referer matches any blocked origin pattern.
+func IsOriginBlocked(blockedOrigins []string, originHeader, refererHeader string) bool {
+	if len(blockedOrigins) == 0 {
+		return false
+	}
+	for _, raw := range []string{strings.TrimSpace(originHeader), strings.TrimSpace(refererHeader)} {
+		if raw == "" || strings.EqualFold(raw, "null") {
+			continue
+		}
+		u, err := parseStrictOriginURL(raw)
+		if err != nil {
+			continue
+		}
+		reqHost := strings.ToLower(u.Hostname())
+		reqOrigin := strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
+		for _, pat := range blockedOrigins {
+			if matchOriginPattern(strings.TrimSpace(pat), reqOrigin, reqHost) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // IsOriginAllowed checks whether the request's Origin or Referer matches the
 // sitekey's allowed_origins list. Returns (allowed, matchedHost).
 func IsOriginAllowed(sk SitekeyConfig, originHeader, refererHeader string) (bool, string) {
