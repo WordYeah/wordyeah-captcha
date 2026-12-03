@@ -12,6 +12,15 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 - Zero-CDN interactive playground (`demo/index.html`) and zero-dependency Node.js demo server (`demo/server.mjs`) with both live proxy mode and `--mock` offline PoW mode.
 - Zero-dependency Node.js 20+ reproducible benchmark suite (`bench/benchmark.mjs`) covering offline SHA-256 PoW latency, live `/v1/public/challenge/issue` and `/v1/siteverify` throughput, and one-time replay rejection checks.
 
+## [0.1.2] - 2026-12-03
+
+### Added
+- Automated multi-arch container image (`ghcr.io/wordyeah/wordyeah-captcha`) and cross-platform binary release workflow (`.github/workflows/release.yml`).
+- Live 32-concurrency Redis 7 benchmark results in `docs/BENCHMARK.md` (14,961.2 QPS issue throughput, 100% atomic replay rejection).
+
+### Changed
+- Standardized open-source example domain references to `wuyan.org` (`captcha.wuyan.org`, `member@wuyan.org`).
+
 ## [0.1.1] - 2026-12-03
 
 ### Changed

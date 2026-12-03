@@ -32,7 +32,7 @@ docker compose -f deploy/proxy/docker-compose.yml --profile redis up -d
 
 ## Same-Origin Reverse Proxy
 
-Bind WordYeah Captcha to `127.0.0.1:18765` and expose only the three public `/_challenge/*` routes on your HTTPS domain (`captcha.wordyeah.org`). Keep `/v1/siteverify`, `/v1/public/challenge/verify`, and `/metrics` returning `404` on the public edge.
+Bind WordYeah Captcha to `127.0.0.1:18765` and expose only the three public `/_challenge/*` routes on your HTTPS domain (`captcha.wuyan.org`). Keep `/v1/siteverify`, `/v1/public/challenge/verify`, and `/metrics` returning `404` on the public edge.
 
 Ready-to-use templates:
 - Nginx: [`deploy/proxy/nginx.conf`](./deploy/proxy/nginx.conf)

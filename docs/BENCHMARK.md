@@ -34,8 +34,9 @@ Measured locally against the compiled static Go binary (`CGO_ENABLED=0`, 6.1 MB)
 | Issue (`POST /v1/public/challenge/issue`) | 16 | Memory | 15,064.4 | 0.82 ms | 2.45 ms | N/A |
 | Verify (`POST /v1/siteverify` RTT) | 16 | Memory | 73.8 | 100.80 ms | 205.15 ms | PASS (`timeout-or-duplicate`) |
 | E2E (Issue + Solve + Verify) | 16 | Memory | 73.8 | 212.67 ms | 277.31 ms | PASS (`timeout-or-duplicate`) |
-| Issue (`POST /v1/public/challenge/issue`) | 32 | Redis | Pending live run | Pending live run | Pending live run | N/A |
-| Verify (`POST /v1/siteverify` RTT) | 32 | Redis | Pending live run | Pending live run | Pending live run | Pending live run |
+| Issue (`POST /v1/public/challenge/issue`) | 32 | Redis 7 | 14,961.2 | 1.77 ms | 3.72 ms | N/A |
+| Verify (`POST /v1/siteverify` RTT) | 32 | Redis 7 | 75.3 | 206.36 ms | 397.86 ms | PASS (`timeout-or-duplicate`) |
+| E2E (Issue + Solve + Verify) | 32 | Redis 7 | 75.3 | 427.79 ms | 510.61 ms | PASS (`timeout-or-duplicate`) |
 
 Note: During the E2E phase, the single-process Node.js benchmark harness runs synchronous SHA-256 PoW solving alongside HTTP verify calls, so measured verify RTT includes client event-loop queuing delay; standalone `/v1/siteverify` server processing latency is sub-millisecond.
 

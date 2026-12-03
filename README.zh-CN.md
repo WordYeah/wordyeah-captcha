@@ -32,7 +32,7 @@ docker compose -f deploy/proxy/docker-compose.yml --profile redis up -d
 
 ## 同源反向代理配置
 
-服务端建议仅监听回环地址 `127.0.0.1:18765`，在站点 HTTPS 域名（如 `captcha.wordyeah.org`）下仅开放 `/_challenge/widget.js`、`/_challenge/issue` 与 `/_challenge/degrade`。公网入口必须对 `/_challenge/verify`、`/v1/siteverify`、`/v1/public/challenge/verify` 与 `/metrics` 返回 `404`。
+服务端建议仅监听回环地址 `127.0.0.1:18765`，在站点 HTTPS 域名（如 `captcha.wuyan.org`）下仅开放 `/_challenge/widget.js`、`/_challenge/issue` 与 `/_challenge/degrade`。公网入口必须对 `/_challenge/verify`、`/v1/siteverify`、`/v1/public/challenge/verify` 与 `/metrics` 返回 `404`。
 
 现成部署模板：
 - Nginx：[`deploy/proxy/nginx.conf`](./deploy/proxy/nginx.conf)
