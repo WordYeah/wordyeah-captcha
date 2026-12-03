@@ -1,0 +1,27 @@
+# WordYeah Captcha (llms.txt)
+
+> Self-hosted, zero-external-domain Proof-of-Work CAPTCHA server (Go single binary), `<= 8KB` browser widget, and multi-language SDKs (PHP, TypeScript, Python, Go). Compatible with ALTCHA (`altcha-sha256-v1`), Cap.js (`cap-sha256-v1`), and Cloudflare Turnstile `POST /v1/siteverify`.
+
+## Core Docs
+- `README.md`: English overview, Docker quickstart, feature comparison, and CSS customization.
+- `README.zh-CN.md`: Simplified Chinese overview and quickstart.
+- `docs/ARCHITECTURE.md`: Protocol details (ALTCHA & Cap.js), 3-level adaptive rate limiting (IP, IPv4 `/24`, IPv6 `/64`, sitekey burst), durable file vs Redis replay store, and security boundaries.
+- `docs/API.md`: Complete HTTP API contract (`/healthz`, `/readyz`, `/metrics`, `/v1/public/widget.js`, `/v1/public/challenge/issue`, `/v1/public/challenge/verify`, `/v1/siteverify`, `/v1/public/challenge/degrade`) and env vars.
+- `docs/WIDGET-AND-SDK.md`: `<= 8KB` widget attributes (`data-sitekey`, `data-endpoint`, `data-lang`, `data-brand`, `data-nonce`), CSS tokens (`--wy-accent`, `--wy-radius`, `--wy-bg`, `--wy-border`, `--wy-fg`), JS API (`window.wordyeahChallenge`), CustomEvents, and PHP/TypeScript/Python/Go SDK usage.
+- `docs/DEPLOYMENT.md`: Docker Compose (file store + optional Redis profile), Nginx/OpenResty/Caddy same-origin proxy rules, systemd hardening, and `TRUSTED_PROXIES` guidance.
+- `docs/MIGRATION-FROM-TURNSTILE.md`: 5-minute migration and zero-downtime dual-mode (`verifyTurnstileOrWordYeah`) guide from Cloudflare Turnstile.
+- `docs/BENCHMARK.md`: Reproducible offline PoW and live HTTP benchmark instructions.
+- `CHANGELOG.md`: Release history.
+
+## Deployment Templates
+- `deploy/proxy/nginx.conf`: Nginx same-origin proxy (`/ _challenge/{widget.js,issue,degrade}` open; verify & metrics return `404`).
+- `deploy/proxy/openresty.conf`: OpenResty proxy with `resty.limit.req` edge guard.
+- `deploy/proxy/caddy.Caddyfile`: Caddy 2 same-origin proxy config.
+- `deploy/proxy/docker-compose.yml`: Standalone file-store default + optional `--profile redis`.
+- `deploy/systemd/wordyeah-captcha.service`: Hardened systemd unit.
+- `deploy/systemd/wordyeah-captcha.env.example`: Environment variable template.
+
+## Interactive Demo & Benchmark Tools
+- `demo/index.html`: Zero-CDN interactive playground (theme toggle, `--wy-accent`/`--wy-radius`, `checkbox`/`auto`/`invisible` modes, `zh`/`en`, white-label `data-brand=""`, live telemetry, `/v1/siteverify` JSON viewer, replay test, HTTP 202 degrade simulation).
+- `demo/server.mjs`: Zero-dependency Node.js 20+ demo server supporting `--mock` offline mode or proxying to `http://127.0.0.1:18765`.
+- `bench/benchmark.mjs`: Zero-dependency Node.js 20+ benchmark script supporting `--offline-pow` and live HTTP server testing (`--url`, `--sitekey`, `--secret`, `--concurrency`, `--duration`).

@@ -1,0 +1,47 @@
+# WordYeah Captcha Docker Compose deployment template.
+# Default mode uses durable local file storage on loopback 127.0.0.1:18765.
+# For multi-replica clusters, enable the optional Redis profile:
+#   docker compose --profile redis up -d
+
+services:
+  wordyeah-captcha:
+    image: ghcr.io/wordyeah/wordyeah-captcha:latest
+    container_name: wordyeah-captcha
+    restart: unless-stopped
+    ports:
+      # Bind to loopback only; expose /_challenge/* via Nginx, OpenResty, or Caddy.
+      - "127.0.0.1:18765:8080"
+    environment:
+      WORDYEAH_BIND: "0.0.0.0:8080"
+      # Replace with a 32-byte random hex secret in production (e.g. openssl rand -hex 32).
+      WORDYEAH_HMAC_SECRET: "${WORDYEAH_HMAC_SECRET:-change-me-use-openssl-rand-hex-32}"
+      WORDYEAH_TRUSTED_PROXIES: "${WORDYEAH_TRUSTED_PROXIES:-127.0.0.1,::1}"
+      WORDYEAH_STORE_PATH: "/data/wordyeah-replay.journal"
+      # Optional: set WORDYEAH_REDIS_ADDR=redis:6379 when running with --profile redis.
+      WORDYEAH_REDIS_ADDR: "${WORDYEAH_REDIS_ADDR:-}"
+      WORDYEAH_SITEKEYS_JSON: >
+        ${WORDYEAH_SITEKEYS_JSON:-[{"sitekey":"demo-sitekey","secret":"replace-with-strong-secret","provider":"altcha-sha256-v1","origins":["https://captcha.example.com"],"maxnumber":50000,"difficulty":4,"rate_limit_per_minute":60,"enabled":true}]}
+    volumes:
+      - wordyeah_data:/data
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "/wordyeah-captcha", "-healthcheck"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  redis:
+    image: redis:7-alpine
+    container_name: wordyeah-redis
+    profiles: ["redis"]
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "128mb", "--maxmemory-policy", "volatile-ttl"]
+    volumes:
+      - wordyeah_redis:/data
+
+volumes:
+  wordyeah_data:
+  wordyeah_redis:
