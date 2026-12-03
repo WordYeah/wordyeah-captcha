@@ -38,9 +38,46 @@ jobs:
           CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/wordyeah-captcha ./cmd/wordyeah-captcha
           ls -lh bin/wordyeah-captcha
 
+      - name: Test Go SDK
+        run: (cd sdk/go && go test -race -count=1 ./...)
+
+  widget-and-sdks:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify widget budget and runtime tests
+        run: |
+          node --check web/wordyeah-challenge.js
+          node web/verify-widget.mjs
+          node --check bench/benchmark.mjs
+          node --check demo/server.mjs
+
+      - name: Test TypeScript SDK
+        run: node --test sdk/typescript/test/*.test.mjs
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Test Python SDK
+        run: python3 -m unittest discover -s sdk/python/tests -v
+
+      - name: Test PHP SDK
+        run: |
+          find sdk/php -name '*.php' -print0 | xargs -0 -n1 php -l
+          php sdk/php/tests/run.php
+
   docker-build:
     runs-on: ubuntu-latest
-    needs: go-server
+    needs: [go-server, widget-and-sdks]
     steps:
       - name: Checkout
         uses: actions/checkout@v4

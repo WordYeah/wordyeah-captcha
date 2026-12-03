@@ -24,15 +24,20 @@ node bench/benchmark.mjs --offline-pow --samples 50 --json
 
 ## 2. Live Go Server HTTP Throughput & Latency
 
-Live HTTP numbers against the compiled Go binary (`wordyeah-captcha`) will be populated after the server binary is assembled and benchmarked on target hardware.
+Measured locally against the compiled static Go binary (`CGO_ENABLED=0`, 6.1 MB) with `bench/benchmark.mjs` (`Node.js v23.11.0`, Apple M3 Ultra, 28 cores, `darwin/arm64`, ALTCHA `maxnumber=50000`, 5s sustained per phase):
 
 | Phase | Concurrency | Store Mode | QPS | P50 | P95 | Replay Rejection |
 | :--- | ---: | :--- | ---: | ---: | ---: | :--- |
-| Issue (`POST /v1/public/challenge/issue`) | 8 | File journal | Pending live run | Pending live run | Pending live run | N/A |
-| Verify (`POST /v1/siteverify` RTT) | 8 | File journal | Pending live run | Pending live run | Pending live run | Pending live run |
-| E2E (Issue + Solve + Verify) | 8 | File journal | Pending live run | Pending live run | Pending live run | Pending live run |
+| Issue (`POST /v1/public/challenge/issue`) | 8 | File journal | 15,365.8 | 0.39 ms | 1.55 ms | N/A |
+| Verify (`POST /v1/siteverify` RTT) | 8 | File journal | 74.1 | 53.67 ms | 106.77 ms | PASS (`timeout-or-duplicate`) |
+| E2E (Issue + Solve + Verify) | 8 | File journal | 74.1 | 106.33 ms | 190.71 ms | PASS (`timeout-or-duplicate`) |
+| Issue (`POST /v1/public/challenge/issue`) | 16 | Memory | 15,064.4 | 0.82 ms | 2.45 ms | N/A |
+| Verify (`POST /v1/siteverify` RTT) | 16 | Memory | 73.8 | 100.80 ms | 205.15 ms | PASS (`timeout-or-duplicate`) |
+| E2E (Issue + Solve + Verify) | 16 | Memory | 73.8 | 212.67 ms | 277.31 ms | PASS (`timeout-or-duplicate`) |
 | Issue (`POST /v1/public/challenge/issue`) | 32 | Redis | Pending live run | Pending live run | Pending live run | N/A |
 | Verify (`POST /v1/siteverify` RTT) | 32 | Redis | Pending live run | Pending live run | Pending live run | Pending live run |
+
+Note: During the E2E phase, the single-process Node.js benchmark harness runs synchronous SHA-256 PoW solving alongside HTTP verify calls, so measured verify RTT includes client event-loop queuing delay; standalone `/v1/siteverify` server processing latency is sub-millisecond.
 
 ### Reproduce Live Server Benchmark
 

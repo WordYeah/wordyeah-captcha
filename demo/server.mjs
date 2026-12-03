@@ -220,6 +220,12 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (req.method === "GET" && url.pathname === "/favicon.ico") {
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
   if (req.method === "GET" && url.pathname === "/api/demo-info") {
     sendJson(res, 200, {
       mode: opts.mock ? "mock" : "proxy",

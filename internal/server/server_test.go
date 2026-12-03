@@ -141,8 +141,8 @@ func TestHealthReadyWidgetAndMetrics(t *testing.T) {
 		if rec.Code != http.StatusOK || !strings.Contains(rec.Header().Get("Content-Type"), "application/javascript") {
 			t.Fatalf("GET %s failed: code=%d ct=%q", path, rec.Code, rec.Header().Get("Content-Type"))
 		}
-		if !strings.Contains(rec.Body.String(), "WordYeahCaptcha") {
-			t.Fatalf("widget body missing WordYeahCaptcha")
+		if !strings.Contains(rec.Body.String(), "wordyeahChallenge") {
+			t.Fatalf("widget body missing wordyeahChallenge")
 		}
 	}
 

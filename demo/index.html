@@ -762,6 +762,9 @@
           if (res.ok) {
             const info = await res.json();
             state.backendMode = info.mode || "proxy";
+            if (info.sitekey) {
+              $("sitekeyInput").value = info.sitekey;
+            }
             $("backendModeBadge").textContent = info.mode === "mock"
               ? "Local Mock Mode (Offline PoW)"
               : "Connected: " + (info.upstream || "127.0.0.1:18765");
