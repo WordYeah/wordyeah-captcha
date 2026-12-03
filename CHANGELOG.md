@@ -12,6 +12,12 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 - Zero-CDN interactive playground (`demo/index.html`) and zero-dependency Node.js demo server (`demo/server.mjs`) with both live proxy mode and `--mock` offline PoW mode.
 - Zero-dependency Node.js 20+ reproducible benchmark suite (`bench/benchmark.mjs`) covering offline SHA-256 PoW latency, live `/v1/public/challenge/issue` and `/v1/siteverify` throughput, and one-time replay rejection checks.
 
+## [0.2.0] - 2026-12-03
+
+### Added
+- Optional `control_plane` hot-reload snapshot sync (`GET /internal/v1/snapshot` with `ETag` + `X-WordYeah-Signature` HMAC verification, `atomic.Pointer` zero-lock swap, and local cache fail-safe on control-plane outage).
+- Per-sitekey `previous_secret` smooth rotation with expiry grace window, instant `suspended` / `blocked_origins` / `blocked_cidrs` kill-switch enforcement, and zero-IP minute-aggregated usage batch reporter (`POST /internal/v1/usage/batch`).
+
 ## [0.1.2] - 2026-12-03
 
 ### Added
