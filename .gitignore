@@ -1,0 +1,14 @@
+.DS_Store
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+/bin/
+/dist/
+coverage.out
+node_modules/
+__pycache__/
+.pytest_cache/
+*.pyc
+.env

@@ -1,0 +1,11 @@
+WordYeah Captcha (无言验证)
+Copyright 2026 WordYeah Contributors (WenPai Technology)
+
+This project is an independent, clean-room implementation under the MIT License.
+Its wire protocol is designed for compatibility with:
+- ALTCHA open SHA-256 challenge specification (`altcha-sha256-v1`)
+- Cap.js open SHA-256 proof-of-work specification (`cap-sha256-v1`)
+- Cloudflare Turnstile `/siteverify` HTTP response contract (for drop-in migration)
+
+WordYeah Captcha is not affiliated with, endorsed by, or an official distribution
+of ALTCHA, Cap.js, or Cloudflare. All trademarks belong to their respective owners.
