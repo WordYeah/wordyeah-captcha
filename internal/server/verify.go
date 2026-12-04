@@ -1,9 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -11,17 +13,161 @@ import (
 	wycrypto "github.com/wordyeah/wordyeah-captcha/internal/crypto"
 )
 
-var reasonToErrorCode = map[string]string{
-	"challenge_expired":             "timeout-or-duplicate",
-	"challenge_replayed_or_unknown": "timeout-or-duplicate",
-	"malformed_payload":             "invalid-input-response",
-	"missing_fields":                "invalid-input-response",
-	"invalid_number":                "invalid-input-response",
-	"invalid_parameters":            "invalid-input-response",
-	"invalid_solution":              "invalid-input-response",
-	"invalid_pow_solution":          "invalid-input-response",
-	"invalid_signature":             "invalid-input-response",
-	"unsupported_provider":          "bad-request",
+var (
+	emptyErrorCodes         = []string{}
+	errInvalidInputSecret   = []string{"invalid-input-secret"}
+	errSitekeySuspended     = []string{"sitekey-suspended"}
+	errMissingInputResponse = []string{"missing-input-response"}
+	errInvalidInputResponse = []string{"invalid-input-response"}
+	errInternalError        = []string{"internal-error"}
+	errTimeoutOrDuplicate   = []string{"timeout-or-duplicate"}
+	errBadRequest           = []string{"bad-request"}
+)
+
+var reasonToErrorCodes = map[string][]string{
+	"challenge_expired":             errTimeoutOrDuplicate,
+	"challenge_replayed_or_unknown": errTimeoutOrDuplicate,
+	"malformed_payload":             errInvalidInputResponse,
+	"missing_fields":                errInvalidInputResponse,
+	"invalid_number":                errInvalidInputResponse,
+	"invalid_parameters":            errInvalidInputResponse,
+	"invalid_solution":              errInvalidInputResponse,
+	"invalid_pow_solution":          errInvalidInputResponse,
+	"invalid_signature":             errInvalidInputResponse,
+	"unsupported_provider":          errBadRequest,
+}
+
+type verifyTokenField struct {
+	str string
+	raw json.RawMessage
+}
+
+func (f *verifyTokenField) UnmarshalJSON(data []byte) error {
+	b := bytes.TrimSpace(data)
+	if len(b) == 0 || bytes.Equal(b, []byte("null")) {
+		f.str = ""
+		f.raw = nil
+		return nil
+	}
+	if b[0] == '"' {
+		var s string
+		if err := json.Unmarshal(b, &s); err != nil {
+			return err
+		}
+		f.str = s
+		f.raw = nil
+		return nil
+	}
+	if b[0] == '{' {
+		f.str = string(b)
+		f.raw = nil
+		return nil
+	}
+	f.str = ""
+	f.raw = append([]byte(nil), b...)
+	return nil
+}
+
+func (f verifyTokenField) value() any {
+	if strings.TrimSpace(f.str) != "" {
+		return f.str
+	}
+	if len(f.raw) > 0 {
+		return f.raw
+	}
+	return nil
+}
+
+type flexInt64 struct {
+	val int64
+	set bool
+}
+
+func (f *flexInt64) UnmarshalJSON(data []byte) error {
+	b := bytes.TrimSpace(data)
+	if len(b) == 0 || bytes.Equal(b, []byte("null")) {
+		f.val = 0
+		f.set = false
+		return nil
+	}
+	if b[0] == '"' {
+		var s string
+		if err := json.Unmarshal(b, &s); err != nil {
+			return err
+		}
+		*f = parseFlexInt64String(s)
+		return nil
+	}
+	if v, err := strconv.ParseInt(string(b), 10, 64); err == nil {
+		f.val = v
+		f.set = true
+		return nil
+	}
+	if fv, err := strconv.ParseFloat(string(b), 64); err == nil {
+		f.val = int64(fv)
+		f.set = true
+		return nil
+	}
+	f.val = 0
+	f.set = false
+	return nil
+}
+
+func parseFlexInt64String(s string) flexInt64 {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return flexInt64{}
+	}
+	if v, err := strconv.ParseInt(s, 10, 64); err == nil {
+		return flexInt64{val: v, set: true}
+	}
+	if fv, err := strconv.ParseFloat(s, 64); err == nil {
+		return flexInt64{val: int64(fv), set: true}
+	}
+	return flexInt64{}
+}
+
+type verifyRequest struct {
+	Secret         string           `json:"secret"`
+	Response       verifyTokenField `json:"response"`
+	Token          verifyTokenField `json:"token"`
+	Payload        verifyTokenField `json:"payload"`
+	CaptchaToken   verifyTokenField `json:"captcha_token"`
+	Sitekey        string           `json:"sitekey"`
+	Provider       string           `json:"provider"`
+	RemoteIP       string           `json:"remoteip"`
+	IdempotencyKey string           `json:"idempotency_key"`
+	SolveMs        flexInt64        `json:"solve_ms"`
+	ElapsedMs      flexInt64        `json:"elapsed_ms"`
+	Took           flexInt64        `json:"took"`
+}
+
+func (req *verifyRequest) extractToken() any {
+	if v := req.Payload.value(); v != nil {
+		return v
+	}
+	if v := req.Token.value(); v != nil {
+		return v
+	}
+	if v := req.Response.value(); v != nil {
+		return v
+	}
+	if v := req.CaptchaToken.value(); v != nil {
+		return v
+	}
+	return nil
+}
+
+type verifyResponse struct {
+	Success     bool     `json:"success"`
+	OK          bool     `json:"ok"`
+	Verified    bool     `json:"verified"`
+	Reason      string   `json:"reason"`
+	ChallengeID string   `json:"challenge_id"`
+	ChallengeTS string   `json:"challenge_ts"`
+	Hostname    string   `json:"hostname"`
+	Provider    string   `json:"provider"`
+	ErrorCodes  []string `json:"error-codes"`
 }
 
 func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
@@ -30,15 +176,15 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, status, errMsg := readVerifyPayload(r)
+	req, status, errMsg := readVerifyRequest(r)
 	if errMsg != "" {
 		writeJSONError(w, status, errMsg)
 		return
 	}
 
 	now := s.nowFunc()
-	secret := strings.TrimSpace(mapString(body, "secret"))
-	sitekeyOpt := strings.TrimSpace(mapString(body, "sitekey"))
+	secret := strings.TrimSpace(req.Secret)
+	sitekeyOpt := strings.TrimSpace(req.Sitekey)
 
 	sk, ok := s.verifySecret(secret, sitekeyOpt, now)
 	if !ok {
@@ -48,7 +194,7 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 				rec.RecordRejected(sitekeyOpt, now)
 			}
 		}
-		writeJSON(w, http.StatusOK, buildVerifyResponse(false, "invalid_input_secret", "", "", "", now, []string{"invalid-input-secret"}))
+		writeJSON(w, http.StatusOK, buildVerifyResponse(false, "invalid_input_secret", "", "", "", now, errInvalidInputSecret))
 		return
 	}
 
@@ -57,21 +203,25 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 		if rec := s.getUsage(); rec != nil {
 			rec.RecordRejected(sk.Sitekey, now)
 		}
-		writeJSON(w, http.StatusOK, buildVerifyResponse(false, "sitekey_suspended", "", sk.Provider, sk.PrimaryHostname, now, []string{"sitekey-suspended"}))
+		writeJSON(w, http.StatusOK, buildVerifyResponse(false, "sitekey_suspended", "", sk.Provider, sk.PrimaryHostname, now, errSitekeySuspended))
 		return
 	}
 
-	rawToken := extractVerifyToken(body)
+	rawToken := req.extractToken()
 	if rawToken == nil {
 		s.metrics.IncRejected()
 		if rec := s.getUsage(); rec != nil {
 			rec.RecordRejected(sk.Sitekey, now)
 		}
-		writeJSON(w, http.StatusOK, buildVerifyResponse(false, "missing_input_response", "", sk.Provider, sk.PrimaryHostname, now, []string{"missing-input-response"}))
+		writeJSON(w, http.StatusOK, buildVerifyResponse(false, "missing_input_response", "", sk.Provider, sk.PrimaryHostname, now, errMissingInputResponse))
 		return
 	}
 
-	requestedProvider := strings.TrimSpace(mapString(body, "provider"))
+	if s.guardCrossSiteVerify(w, &req, sk, rawToken, now) {
+		return
+	}
+
+	requestedProvider := strings.TrimSpace(req.Provider)
 	if requestedProvider == "" {
 		requestedProvider = sk.Provider
 	}
@@ -82,11 +232,11 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 		if rec := s.getUsage(); rec != nil {
 			rec.RecordRejected(sk.Sitekey, now)
 		}
-		code := reasonToErrorCode[res.Reason]
-		if code == "" {
-			code = "invalid-input-response"
+		codes := reasonToErrorCodes[res.Reason]
+		if len(codes) == 0 {
+			codes = errInvalidInputResponse
 		}
-		writeJSON(w, http.StatusOK, buildVerifyResponse(false, res.Reason, res.ChallengeID, res.Provider, sk.PrimaryHostname, now, []string{code}))
+		writeJSON(w, http.StatusOK, buildVerifyResponse(false, res.Reason, res.ChallengeID, res.Provider, sk.PrimaryHostname, now, codes))
 		return
 	}
 
@@ -104,7 +254,7 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 		if rec := s.getUsage(); rec != nil {
 			rec.RecordRejected(sk.Sitekey, now)
 		}
-		writeJSON(w, http.StatusOK, buildVerifyResponse(false, "internal_store_error", res.ChallengeID, res.Provider, sk.PrimaryHostname, now, []string{"internal-error"}))
+		writeJSON(w, http.StatusOK, buildVerifyResponse(false, "internal_store_error", res.ChallengeID, res.Provider, sk.PrimaryHostname, now, errInternalError))
 		return
 	}
 	if !consumed {
@@ -112,25 +262,31 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 		if rec := s.getUsage(); rec != nil {
 			rec.RecordRejected(sk.Sitekey, now)
 		}
-		writeJSON(w, http.StatusOK, buildVerifyResponse(false, "challenge_replayed_or_unknown", res.ChallengeID, res.Provider, sk.PrimaryHostname, now, []string{"timeout-or-duplicate"}))
+		writeJSON(w, http.StatusOK, buildVerifyResponse(false, "challenge_replayed_or_unknown", res.ChallengeID, res.Provider, sk.PrimaryHostname, now, errTimeoutOrDuplicate))
 		return
 	}
 
 	s.metrics.IncVerified()
 	if rec := s.getUsage(); rec != nil {
-		solveMs := resolveSolveMs(res, body, sk.TTLSeconds, now)
+		solveMs := resolveSolveMs(res, &req, sk.TTLSeconds, now)
 		rec.RecordVerifiedWithSolveMs(sk.Sitekey, now, solveMs)
 	}
 	writeJSON(w, http.StatusOK, buildVerifyResponse(true, "verified", res.ChallengeID, res.Provider, sk.PrimaryHostname, now, nil))
 }
 
-func resolveSolveMs(res wycrypto.VerifyResult, body map[string]any, ttlSeconds int, now time.Time) int64 {
+func resolveSolveMs(res wycrypto.VerifyResult, req *verifyRequest, ttlSeconds int, now time.Time) int64 {
 	if res.SolveMs > 0 {
 		return clampSolveMs(res.SolveMs)
 	}
-	for _, key := range []string{"solve_ms", "elapsed_ms", "took"} {
-		if v, ok := mapInt64(body, key); ok && v > 0 {
-			return clampSolveMs(v)
+	if req != nil {
+		if req.SolveMs.set && req.SolveMs.val > 0 {
+			return clampSolveMs(req.SolveMs.val)
+		}
+		if req.ElapsedMs.set && req.ElapsedMs.val > 0 {
+			return clampSolveMs(req.ElapsedMs.val)
+		}
+		if req.Took.set && req.Took.val > 0 {
+			return clampSolveMs(req.Took.val)
 		}
 	}
 	if res.ExpiresAt > 0 {
@@ -152,37 +308,6 @@ func clampSolveMs(ms int64) int64 {
 		return maxSolveMs
 	}
 	return ms
-}
-
-func mapInt64(m map[string]any, key string) (int64, bool) {
-	if m == nil {
-		return 0, false
-	}
-	v, ok := m[key]
-	if !ok || v == nil {
-		return 0, false
-	}
-	switch n := v.(type) {
-	case json.Number:
-		if i, err := n.Int64(); err == nil {
-			return i, true
-		}
-		if f, err := n.Float64(); err == nil {
-			return int64(f), true
-		}
-	case float64:
-		return int64(n), true
-	case int64:
-		return n, true
-	case int:
-		return int64(n), true
-	case string:
-		var parsed int64
-		if err := json.Unmarshal([]byte(strings.TrimSpace(n)), &parsed); err == nil {
-			return parsed, true
-		}
-	}
-	return 0, false
 }
 
 func (s *Server) verifySecret(secret, sitekeyOpt string, now time.Time) (config.SitekeyConfig, bool) {
@@ -225,79 +350,84 @@ func matchSitekeySecret(sk config.SitekeyConfig, candidate string, now time.Time
 	return primaryMatch || prevMatch
 }
 
-func readVerifyPayload(r *http.Request) (map[string]any, int, string) {
-	raw, status, errMsg := readLimitedBody(r)
+func readVerifyRequest(r *http.Request) (verifyRequest, int, string) {
+	buf := getJSONBuf()
+	defer putJSONBuf(buf)
+
+	raw, status, errMsg := readLimitedBodyInto(r, buf)
 	if errMsg != "" {
-		return nil, status, errMsg
+		return verifyRequest{}, status, errMsg
 	}
-	trimmed := strings.TrimSpace(string(raw))
-	if trimmed == "" {
-		return map[string]any{}, http.StatusOK, ""
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return verifyRequest{}, http.StatusOK, ""
 	}
 
-	ct := strings.ToLower(strings.TrimSpace(strings.Split(r.Header.Get("Content-Type"), ";")[0]))
+	ct := r.Header.Get("Content-Type")
+	if semi := strings.IndexByte(ct, ';'); semi >= 0 {
+		ct = ct[:semi]
+	}
+	ct = strings.ToLower(strings.TrimSpace(ct))
 	if ct == "application/x-www-form-urlencoded" {
-		vals, err := url.ParseQuery(trimmed)
+		req, err := parseVerifyForm(string(trimmed))
 		if err != nil {
-			return nil, http.StatusBadRequest, "invalid_form_body"
+			return verifyRequest{}, http.StatusBadRequest, "invalid_form_body"
 		}
-		out := make(map[string]any, len(vals))
-		for k, v := range vals {
-			if len(v) > 0 {
-				out[k] = v[0]
-			} else {
-				out[k] = ""
-			}
-		}
-		return out, http.StatusOK, ""
+		return req, http.StatusOK, ""
 	}
 
-	dec := json.NewDecoder(strings.NewReader(trimmed))
-	dec.UseNumber()
-	var m map[string]any
-	if err := dec.Decode(&m); err != nil {
-		return nil, http.StatusBadRequest, "invalid_json"
+	if bytes.Equal(trimmed, []byte("null")) {
+		return verifyRequest{}, http.StatusBadRequest, "request_body_must_be_object"
 	}
-	if m == nil {
-		return nil, http.StatusBadRequest, "request_body_must_be_object"
+	if trimmed[0] != '{' {
+		return verifyRequest{}, http.StatusBadRequest, "invalid_json"
 	}
-	return m, http.StatusOK, ""
+	var req verifyRequest
+	if err := json.Unmarshal(trimmed, &req); err != nil {
+		return verifyRequest{}, http.StatusBadRequest, "invalid_json"
+	}
+	return req, http.StatusOK, ""
 }
 
-func extractVerifyToken(body map[string]any) any {
-	for _, key := range []string{"payload", "token", "response"} {
-		v, ok := body[key]
-		if !ok || v == nil {
-			continue
-		}
-		if s, isStr := v.(string); isStr {
-			if strings.TrimSpace(s) == "" {
-				continue
-			}
-		}
-		return v
+func parseVerifyForm(trimmed string) (verifyRequest, error) {
+	vals, err := url.ParseQuery(trimmed)
+	if err != nil {
+		return verifyRequest{}, err
 	}
-	return nil
+	var req verifyRequest
+	req.Secret = vals.Get("secret")
+	req.Response.str = vals.Get("response")
+	req.Token.str = vals.Get("token")
+	req.Payload.str = vals.Get("payload")
+	req.CaptchaToken.str = vals.Get("captcha_token")
+	req.Sitekey = vals.Get("sitekey")
+	req.Provider = vals.Get("provider")
+	req.RemoteIP = vals.Get("remoteip")
+	req.IdempotencyKey = vals.Get("idempotency_key")
+	req.SolveMs = parseFlexInt64String(vals.Get("solve_ms"))
+	req.ElapsedMs = parseFlexInt64String(vals.Get("elapsed_ms"))
+	req.Took = parseFlexInt64String(vals.Get("took"))
+	return req, nil
 }
 
-func buildVerifyResponse(valid bool, reason, challengeID, provider, hostname string, ts time.Time, errCodes []string) map[string]any {
-	codes := []string{}
+func buildVerifyResponse(valid bool, reason, challengeID, provider, hostname string, ts time.Time, errCodes []string) verifyResponse {
+	codes := emptyErrorCodes
 	if !valid {
 		if len(errCodes) > 0 {
 			codes = errCodes
 		} else {
-			codes = []string{"invalid-input-response"}
+			codes = errInvalidInputResponse
 		}
 	}
-	return map[string]any{
-		"success":      valid,
-		"ok":           valid,
-		"verified":     valid,
-		"reason":       reason,
-		"challenge_id": challengeID,
-		"challenge_ts": ts.UTC().Format(time.RFC3339),
-		"hostname":     hostname,
-		"provider":     provider,
-		"error-codes":  codes,
+	return verifyResponse{
+		Success:     valid,
+		OK:          valid,
+		Verified:    valid,
+		Reason:      reason,
+		ChallengeID: challengeID,
+		ChallengeTS: ts.UTC().Format(time.RFC3339),
+		Hostname:    hostname,
+		Provider:    provider,
+		ErrorCodes:  codes,
 	}
 }

@@ -137,6 +137,61 @@ func (s *Server) Handler() http.Handler {
 	return s.mux
 }
 
+type healthResponse struct {
+	Status   string `json:"status"`
+	Store    string `json:"store"`
+	Sitekeys int    `json:"sitekeys"`
+	Error    string `json:"error,omitempty"`
+}
+
+type issueRequest struct {
+	Sitekey  string `json:"sitekey"`
+	Provider string `json:"provider"`
+}
+
+type degradePolicyResponse struct {
+	Status           string `json:"status"`
+	TimeoutMs        int    `json:"timeout_ms"`
+	FallbackEndpoint string `json:"fallback_endpoint"`
+	FallbackStatus   int    `json:"fallback_status"`
+	FallbackAction   string `json:"fallback_action"`
+	PreserveContent  bool   `json:"preserve_content"`
+}
+
+var defaultDegradePolicy = degradePolicyResponse{
+	Status:           "pending_moderation",
+	TimeoutMs:        5000,
+	FallbackEndpoint: "/v1/public/challenge/degrade",
+	FallbackStatus:   http.StatusAccepted,
+	FallbackAction:   "pending_moderation",
+	PreserveContent:  true,
+}
+
+type issueResponse struct {
+	ChallengeID    string                `json:"challenge_id"`
+	Provider       string                `json:"provider"`
+	EscalationTier int                   `json:"escalation_tier"`
+	Challenge      map[string]any        `json:"challenge"`
+	ExpiresAt      int64                 `json:"expires_at"`
+	DegradePolicy  degradePolicyResponse `json:"degrade_policy"`
+}
+
+type degradeRequest struct {
+	Sitekey  string `json:"sitekey"`
+	Provider string `json:"provider"`
+	Scene    string `json:"scene"`
+	Reason   string `json:"reason"`
+}
+
+type degradeResponse struct {
+	Status          string `json:"status"`
+	PreserveContent bool   `json:"preserve_content"`
+	Provider        string `json:"provider"`
+	Scene           string `json:"scene"`
+	Reason          string `json:"reason"`
+	Sitekey         string `json:"sitekey"`
+}
+
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/healthz", s.handleHealth)
 	s.mux.HandleFunc("/readyz", s.handleReady)
@@ -149,9 +204,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/v1/public/challenge/issue", s.handleIssue)
 	s.mux.HandleFunc("/v1/challenge", s.handleIssue)
 
-	s.mux.HandleFunc("/v1/public/challenge/verify", s.instrumentVerify(s.guardCrossSiteVerify(s.handleVerify)))
-	s.mux.HandleFunc("/v1/verify", s.instrumentVerify(s.guardCrossSiteVerify(s.handleVerify)))
-	s.mux.HandleFunc("/v1/siteverify", s.instrumentVerify(s.guardCrossSiteVerify(s.handleVerify)))
+	s.mux.HandleFunc("/v1/public/challenge/verify", s.instrumentVerify(s.handleVerify))
+	s.mux.HandleFunc("/v1/verify", s.instrumentVerify(s.handleVerify))
+	s.mux.HandleFunc("/v1/siteverify", s.instrumentVerify(s.handleVerify))
 
 	s.mux.HandleFunc("/v1/public/challenge/degrade", s.handleDegrade)
 	s.mux.HandleFunc("/v1/degrade", s.handleDegrade)
@@ -162,10 +217,10 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"status":   "ok",
-		"store":    s.store.Name(),
-		"sitekeys": len(s.loadRuntime().Sitekeys),
+	writeJSON(w, http.StatusOK, healthResponse{
+		Status:   "ok",
+		Store:    s.store.Name(),
+		Sitekeys: len(s.loadRuntime().Sitekeys),
 	})
 }
 
@@ -175,18 +230,18 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.store.Ping(r.Context()); err != nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
-			"status":   "unready",
-			"store":    s.store.Name(),
-			"sitekeys": len(s.loadRuntime().Sitekeys),
-			"error":    "store_unavailable",
+		writeJSON(w, http.StatusServiceUnavailable, healthResponse{
+			Status:   "unready",
+			Store:    s.store.Name(),
+			Sitekeys: len(s.loadRuntime().Sitekeys),
+			Error:    "store_unavailable",
 		})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"status":   "ok",
-		"store":    s.store.Name(),
-		"sitekeys": len(s.loadRuntime().Sitekeys),
+	writeJSON(w, http.StatusOK, healthResponse{
+		Status:   "ok",
+		Store:    s.store.Name(),
+		Sitekeys: len(s.loadRuntime().Sitekeys),
 	})
 }
 
@@ -282,12 +337,12 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	defer func() { s.metrics.ObserveRequestDuration("issue", time.Since(start)) }()
 
-	body, status, errMsg := readLimitedJSONMap(r)
-	if errMsg != "" {
+	var req issueRequest
+	if status, errMsg := readLimitedJSONStruct(r, &req); errMsg != "" {
 		writeJSONError(w, status, errMsg)
 		return
 	}
-	sitekey := strings.TrimSpace(mapString(body, "sitekey"))
+	sitekey := strings.TrimSpace(req.Sitekey)
 	if sitekey == "" {
 		writeJSONError(w, http.StatusBadRequest, "missing_sitekey")
 		return
@@ -336,7 +391,7 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 	)
 
 	provider := sk.Provider
-	if reqProv := strings.TrimSpace(mapString(body, "provider")); reqProv != "" {
+	if reqProv := strings.TrimSpace(req.Provider); reqProv != "" {
 		provider = strings.ToLower(reqProv)
 	}
 
@@ -369,20 +424,13 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set(adaptive.HeaderRiskTier, string(riskTier))
-	writeJSON(w, http.StatusOK, map[string]any{
-		"challenge_id":    issued.ChallengeID,
-		"provider":        issued.Provider,
-		"escalation_tier": decision.Tier,
-		"challenge":       issued.Challenge,
-		"expires_at":      issued.ExpiresAt,
-		"degrade_policy": map[string]any{
-			"status":            "pending_moderation",
-			"timeout_ms":        5000,
-			"fallback_endpoint": "/v1/public/challenge/degrade",
-			"fallback_status":   http.StatusAccepted,
-			"fallback_action":   "pending_moderation",
-			"preserve_content":  true,
-		},
+	writeJSON(w, http.StatusOK, issueResponse{
+		ChallengeID:    issued.ChallengeID,
+		Provider:       issued.Provider,
+		EscalationTier: decision.Tier,
+		Challenge:      issued.Challenge,
+		ExpiresAt:      issued.ExpiresAt,
+		DegradePolicy:  defaultDegradePolicy,
 	})
 }
 
@@ -396,12 +444,12 @@ func (s *Server) handleDegrade(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, status, errMsg := readLimitedJSONMap(r)
-	if errMsg != "" {
+	var req degradeRequest
+	if status, errMsg := readLimitedJSONStruct(r, &req); errMsg != "" {
 		writeJSONError(w, status, errMsg)
 		return
 	}
-	sitekey := strings.TrimSpace(mapString(body, "sitekey"))
+	sitekey := strings.TrimSpace(req.Sitekey)
 	if sitekey == "" {
 		writeJSONError(w, http.StatusBadRequest, "missing_sitekey")
 		return
@@ -418,15 +466,15 @@ func (s *Server) handleDegrade(w http.ResponseWriter, r *http.Request) {
 	}
 	applyCORSHeaders(w, r, sk)
 
-	provider := strings.ToLower(strings.TrimSpace(mapString(body, "provider")))
+	provider := strings.ToLower(strings.TrimSpace(req.Provider))
 	if provider == "" {
 		provider = sk.Provider
 	}
-	scene := strings.TrimSpace(mapString(body, "scene"))
+	scene := strings.TrimSpace(req.Scene)
 	if scene == "" {
 		scene = "public_challenge"
 	}
-	reason := strings.TrimSpace(mapString(body, "reason"))
+	reason := strings.TrimSpace(req.Reason)
 	if reason == "" {
 		reason = "challenge_client_degraded"
 	}
@@ -435,13 +483,13 @@ func (s *Server) handleDegrade(w http.ResponseWriter, r *http.Request) {
 	if rec := s.getUsage(); rec != nil {
 		rec.RecordDegraded(sk.Sitekey, s.nowFunc())
 	}
-	writeJSON(w, http.StatusAccepted, map[string]any{
-		"status":           "pending_moderation",
-		"preserve_content": true,
-		"provider":         provider,
-		"scene":            scene,
-		"reason":           reason,
-		"sitekey":          sk.Sitekey,
+	writeJSON(w, http.StatusAccepted, degradeResponse{
+		Status:          "pending_moderation",
+		PreserveContent: true,
+		Provider:        provider,
+		Scene:           scene,
+		Reason:          reason,
+		Sitekey:         sk.Sitekey,
 	})
 }
 
@@ -449,6 +497,14 @@ type verifyCaptureWriter struct {
 	http.ResponseWriter
 	status int
 	body   bytes.Buffer
+}
+
+var verifyCapturePool = sync.Pool{
+	New: func() any {
+		cw := &verifyCaptureWriter{}
+		cw.body.Grow(512)
+		return cw
+	},
 }
 
 func (w *verifyCaptureWriter) WriteHeader(code int) {
@@ -468,10 +524,19 @@ func (s *Server) instrumentVerify(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		start := time.Now()
-		cw := &verifyCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+		cw := verifyCapturePool.Get().(*verifyCaptureWriter)
+		cw.ResponseWriter = w
+		cw.status = http.StatusOK
+		cw.body.Reset()
 		next(cw, r)
+		outcome := classifyVerifyOutcome(cw.status, cw.body.Bytes())
+		cw.ResponseWriter = nil
+		if cw.body.Cap() <= maxPooledJSONBuf {
+			cw.body.Reset()
+			verifyCapturePool.Put(cw)
+		}
 		s.metrics.ObserveRequestDuration("verify", time.Since(start))
-		s.metrics.IncVerifyResult(classifyVerifyOutcome(cw.status, cw.body.Bytes()))
+		s.metrics.IncVerifyResult(outcome)
 	}
 }
 

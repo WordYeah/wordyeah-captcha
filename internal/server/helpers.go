@@ -3,17 +3,61 @@ package server
 import (
 	"bytes"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/wordyeah/wordyeah-captcha/internal/config"
 	wycrypto "github.com/wordyeah/wordyeah-captcha/internal/crypto"
 )
+
+const maxPooledJSONBuf = 64 * 1024
+
+var jsonBufPool = sync.Pool{
+	New: func() any {
+		return bytes.NewBuffer(make([]byte, 0, 512))
+	},
+}
+
+func getJSONBuf() *bytes.Buffer {
+	buf := jsonBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	return buf
+}
+
+func putJSONBuf(buf *bytes.Buffer) {
+	if buf.Cap() <= maxPooledJSONBuf {
+		buf.Reset()
+		jsonBufPool.Put(buf)
+	}
+}
+
+type errorResponse struct {
+	Detail string `json:"detail"`
+}
+
+type policyErrorResponse struct {
+	Error  string `json:"error"`
+	Detail string `json:"detail"`
+}
+
+type tokenHeader struct {
+	Salt        string          `json:"salt"`
+	Challenge   string          `json:"challenge"`
+	Token       string          `json:"token"`
+	ChallengeID string          `json:"challenge_id"`
+	Signature   string          `json:"signature"`
+	Provider    string          `json:"provider"`
+	Number      json.RawMessage `json:"number"`
+	Nonce       json.RawMessage `json:"nonce"`
+	Challenges  json.RawMessage `json:"challenges"`
+}
 
 func (s *Server) handlePreflight(w http.ResponseWriter, r *http.Request) {
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
@@ -110,121 +154,169 @@ func (s *Server) lookupIssuedSitekey(challengeID string, now time.Time) (string,
 	return entry.sitekey, true
 }
 
-func (s *Server) guardCrossSiteVerify(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			next(w, r)
-			return
-		}
-		raw, status, errMsg := readLimitedBody(r)
-		if errMsg != "" {
-			writeJSONError(w, status, errMsg)
-			return
-		}
-		r.Body = io.NopCloser(bytes.NewReader(raw))
-
-		body, ok := parseVerifyBodyBytes(r, raw)
-		if !ok {
-			next(w, r)
-			return
-		}
-
-		now := s.nowFunc()
-		secret := strings.TrimSpace(mapString(body, "secret"))
-		sitekeyOpt := strings.TrimSpace(mapString(body, "sitekey"))
-		sk, validSecret := s.verifySecret(secret, sitekeyOpt, now)
-		if !validSecret || sk.Suspended {
-			next(w, r)
-			return
-		}
-
-		rawToken := extractVerifyToken(body)
-		if rawToken == nil {
-			next(w, r)
-			return
-		}
-		decoded, err := wycrypto.DecodeToken(rawToken)
-		if err != nil {
-			next(w, r)
-			return
-		}
-
-		skInSalt, challengeID := extractTokenSitekeyAndID(decoded)
-		mismatch := false
-		if skInSalt != "" && subtle.ConstantTimeCompare([]byte(skInSalt), []byte(sk.Sitekey)) != 1 {
-			mismatch = true
-		}
-		if !mismatch && challengeID != "" {
-			if issuedSK, found := s.lookupIssuedSitekey(challengeID, now); found {
-				if subtle.ConstantTimeCompare([]byte(issuedSK), []byte(sk.Sitekey)) != 1 {
-					mismatch = true
-				}
-			}
-		}
-
-		if mismatch {
-			requestedProvider := strings.TrimSpace(mapString(body, "provider"))
-			if requestedProvider == "" {
-				requestedProvider = sk.Provider
-			}
-			provider := wycrypto.DetectProvider(requestedProvider, decoded)
-			s.metrics.IncRejected()
-			if rec := s.getUsage(); rec != nil {
-				rec.RecordRejected(sk.Sitekey, now)
-			}
-			writeJSON(w, http.StatusOK, buildVerifyResponse(false, "sitekey_mismatch", challengeID, provider, sk.PrimaryHostname, now, []string{"invalid-input-response"}))
-			return
-		}
-
-		next(w, r)
+// guardCrossSiteVerify verifies that the submitted token belongs to the
+// authenticated sitekey without burning tokens belonging to another sitekey.
+// Returns true if the request was rejected with sitekey_mismatch.
+func (s *Server) guardCrossSiteVerify(w http.ResponseWriter, req *verifyRequest, sk config.SitekeyConfig, rawToken any, now time.Time) bool {
+	hdr, ok := decodeTokenHeader(rawToken)
+	if !ok {
+		return false
 	}
+
+	skInSalt, challengeID := extractTokenHeaderSitekeyAndID(hdr)
+	mismatch := false
+	if skInSalt != "" && subtle.ConstantTimeCompare([]byte(skInSalt), []byte(sk.Sitekey)) != 1 {
+		mismatch = true
+	}
+	if !mismatch && challengeID != "" {
+		if issuedSK, found := s.lookupIssuedSitekey(challengeID, now); found {
+			if subtle.ConstantTimeCompare([]byte(issuedSK), []byte(sk.Sitekey)) != 1 {
+				mismatch = true
+			}
+		}
+	}
+
+	if !mismatch {
+		return false
+	}
+
+	requestedProvider := strings.TrimSpace(req.Provider)
+	if requestedProvider == "" {
+		requestedProvider = sk.Provider
+	}
+	provider := detectProviderFromHeader(requestedProvider, hdr)
+	s.metrics.IncRejected()
+	if rec := s.getUsage(); rec != nil {
+		rec.RecordRejected(sk.Sitekey, now)
+	}
+	writeJSON(w, http.StatusOK, buildVerifyResponse(false, "sitekey_mismatch", challengeID, provider, sk.PrimaryHostname, now, errInvalidInputResponse))
+	return true
 }
 
-func parseVerifyBodyBytes(r *http.Request, raw []byte) (map[string]any, bool) {
-	trimmed := strings.TrimSpace(string(raw))
-	if trimmed == "" {
-		return nil, false
+func decodeTokenHeader(rawToken any) (tokenHeader, bool) {
+	s, ok := rawToken.(string)
+	if !ok {
+		return tokenHeader{}, false
 	}
-	ct := strings.ToLower(strings.TrimSpace(strings.Split(r.Header.Get("Content-Type"), ";")[0]))
-	if ct == "application/x-www-form-urlencoded" {
-		vals, err := url.ParseQuery(trimmed)
-		if err != nil {
-			return nil, false
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return tokenHeader{}, false
+	}
+	if s[0] == '{' {
+		var hdr tokenHeader
+		if err := json.Unmarshal([]byte(s), &hdr); err != nil {
+			return tokenHeader{}, false
 		}
-		out := make(map[string]any, len(vals))
-		for k, v := range vals {
-			if len(v) > 0 {
-				out[k] = v[0]
-			} else {
-				out[k] = ""
-			}
+		return hdr, true
+	}
+
+	var encodings [4]*base64.Encoding
+	hasURL := strings.IndexByte(s, '-') >= 0 || strings.IndexByte(s, '_') >= 0
+	if hasURL {
+		if len(s)%4 == 0 {
+			encodings = [4]*base64.Encoding{base64.URLEncoding, base64.RawURLEncoding, base64.StdEncoding, base64.RawStdEncoding}
+		} else {
+			encodings = [4]*base64.Encoding{base64.RawURLEncoding, base64.URLEncoding, base64.RawStdEncoding, base64.StdEncoding}
 		}
-		return out, true
+	} else {
+		if len(s)%4 == 0 {
+			encodings = [4]*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding}
+		} else {
+			encodings = [4]*base64.Encoding{base64.RawStdEncoding, base64.StdEncoding, base64.RawURLEncoding, base64.URLEncoding}
+		}
 	}
-	dec := json.NewDecoder(strings.NewReader(trimmed))
-	dec.UseNumber()
-	var m map[string]any
-	if err := dec.Decode(&m); err != nil || m == nil {
-		return nil, false
+
+	buf := getJSONBuf()
+	defer putJSONBuf(buf)
+
+	for _, enc := range encodings {
+		maxLen := enc.DecodedLen(len(s))
+		buf.Reset()
+		buf.Grow(maxLen)
+		dst := buf.AvailableBuffer()[:maxLen]
+		n, err := enc.Decode(dst, []byte(s))
+		if err != nil || n == 0 {
+			continue
+		}
+		trimmed := bytes.TrimSpace(dst[:n])
+		if len(trimmed) == 0 || trimmed[0] != '{' {
+			continue
+		}
+		var hdr tokenHeader
+		if err := json.Unmarshal(trimmed, &hdr); err == nil {
+			return hdr, true
+		}
 	}
-	return m, true
+	return tokenHeader{}, false
 }
 
-func extractTokenSitekeyAndID(decoded map[string]any) (string, string) {
-	var skInSalt string
-	if salt := strings.TrimSpace(mapString(decoded, "salt")); salt != "" {
-		if idx := strings.IndexByte(salt, '?'); idx >= 0 {
-			if q, err := url.ParseQuery(salt[idx+1:]); err == nil {
-				skInSalt = strings.TrimSpace(q.Get("sitekey"))
-			}
-		}
+func extractTokenHeaderSitekeyAndID(hdr tokenHeader) (string, string) {
+	skInSalt := extractSitekeyFromSalt(hdr.Salt)
+	if id := strings.TrimSpace(hdr.Challenge); id != "" {
+		return skInSalt, id
 	}
-	for _, key := range []string{"challenge", "token", "challenge_id"} {
-		if id := strings.TrimSpace(mapString(decoded, key)); id != "" {
-			return skInSalt, id
-		}
+	if id := strings.TrimSpace(hdr.Token); id != "" {
+		return skInSalt, id
+	}
+	if id := strings.TrimSpace(hdr.ChallengeID); id != "" {
+		return skInSalt, id
+	}
+	if id := strings.TrimSpace(hdr.Signature); id != "" {
+		return skInSalt, id
 	}
 	return skInSalt, ""
+}
+
+func extractSitekeyFromSalt(salt string) string {
+	salt = strings.TrimSpace(salt)
+	idx := strings.IndexByte(salt, '?')
+	if idx < 0 {
+		return ""
+	}
+	q := salt[idx+1:]
+	for len(q) > 0 {
+		var part string
+		if amp := strings.IndexByte(q, '&'); amp >= 0 {
+			part = q[:amp]
+			q = q[amp+1:]
+		} else {
+			part = q
+			q = ""
+		}
+		if strings.HasPrefix(part, "sitekey=") {
+			val := part[len("sitekey="):]
+			if strings.IndexAny(val, "%+") >= 0 {
+				if unesc, err := url.QueryUnescape(val); err == nil {
+					val = unesc
+				}
+			}
+			return strings.TrimSpace(val)
+		}
+	}
+	return ""
+}
+
+func detectProviderFromHeader(requested string, hdr tokenHeader) string {
+	if len(hdr.Nonce) > 0 && hdr.Token != "" {
+		return wycrypto.ProviderCap
+	}
+	if hdr.Challenge != "" && len(hdr.Number) > 0 {
+		return wycrypto.ProviderAltcha
+	}
+	if len(hdr.Challenges) > 0 || strings.EqualFold(strings.TrimSpace(hdr.Provider), wycrypto.ProviderPowV2) {
+		return wycrypto.ProviderPowV2
+	}
+	p := strings.ToLower(strings.TrimSpace(requested))
+	switch p {
+	case "", "altcha", wycrypto.ProviderAltcha:
+		return wycrypto.ProviderAltcha
+	case "cap", wycrypto.ProviderCap:
+		return wycrypto.ProviderCap
+	case "pow-v2", "powv2", wycrypto.ProviderPowV2:
+		return wycrypto.ProviderPowV2
+	default:
+		return p
+	}
 }
 
 func etagMatches(ifNoneMatch, etag string) bool {
@@ -287,7 +379,7 @@ func applyCORSHeaders(w http.ResponseWriter, r *http.Request, sk config.SitekeyC
 	}
 }
 
-func readLimitedBody(r *http.Request) ([]byte, int, string) {
+func readLimitedBodyInto(r *http.Request, buf *bytes.Buffer) ([]byte, int, string) {
 	if cl := strings.TrimSpace(r.Header.Get("Content-Length")); cl != "" {
 		n, err := strconv.ParseInt(cl, 10, 64)
 		if err != nil || n < 0 {
@@ -297,57 +389,63 @@ func readLimitedBody(r *http.Request) ([]byte, int, string) {
 			return nil, http.StatusRequestEntityTooLarge, "request_body_too_large"
 		}
 	}
-	limited := io.LimitReader(r.Body, maxBodyBytes+1)
-	raw, err := io.ReadAll(limited)
-	if err != nil {
+	buf.Reset()
+	n, err := io.CopyN(buf, r.Body, maxBodyBytes+1)
+	if err != nil && err != io.EOF {
 		return nil, http.StatusBadRequest, "read_body_failed"
 	}
-	if len(raw) > maxBodyBytes {
+	if n > maxBodyBytes {
 		return nil, http.StatusRequestEntityTooLarge, "request_body_too_large"
 	}
-	return raw, http.StatusOK, ""
+	return buf.Bytes(), http.StatusOK, ""
 }
 
-func readLimitedJSONMap(r *http.Request) (map[string]any, int, string) {
-	raw, status, errMsg := readLimitedBody(r)
+func readLimitedJSONStruct(r *http.Request, dst any) (int, string) {
+	buf := getJSONBuf()
+	defer putJSONBuf(buf)
+
+	raw, status, errMsg := readLimitedBodyInto(r, buf)
 	if errMsg != "" {
-		return nil, status, errMsg
+		return status, errMsg
 	}
-	if len(strings.TrimSpace(string(raw))) == 0 {
-		return nil, http.StatusBadRequest, "empty_request_body"
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return http.StatusBadRequest, "empty_request_body"
 	}
-	dec := json.NewDecoder(strings.NewReader(string(raw)))
-	dec.UseNumber()
-	var m map[string]any
-	if err := dec.Decode(&m); err != nil {
-		return nil, http.StatusBadRequest, "invalid_json"
+	if bytes.Equal(trimmed, []byte("null")) {
+		return http.StatusBadRequest, "request_body_must_be_object"
 	}
-	if m == nil {
-		return nil, http.StatusBadRequest, "request_body_must_be_object"
+	if trimmed[0] != '{' {
+		return http.StatusBadRequest, "invalid_json"
 	}
-	return m, http.StatusOK, ""
-}
-
-func mapString(m map[string]any, key string) string {
-	v, ok := m[key]
-	if !ok || v == nil {
-		return ""
+	if err := json.Unmarshal(trimmed, dst); err != nil {
+		return http.StatusBadRequest, "invalid_json"
 	}
-	s, _ := v.(string)
-	return s
+	return http.StatusOK, ""
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
+	buf := getJSONBuf()
+	defer putJSONBuf(buf)
+
+	if err := json.NewEncoder(buf).Encode(payload); err != nil {
+		buf.Reset()
+		buf.WriteString("{\"detail\":\"internal_encoding_error\"}\n")
+		status = http.StatusInternalServerError
+	}
+
+	h := w.Header()
+	h.Set("Content-Type", "application/json; charset=utf-8")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Content-Length", strconv.Itoa(buf.Len()))
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(payload)
+	_, _ = w.Write(buf.Bytes())
 }
 
 func writeJSONError(w http.ResponseWriter, status int, detail string) {
-	writeJSON(w, status, map[string]any{"detail": detail})
+	writeJSON(w, status, errorResponse{Detail: detail})
 }
 
 func writePolicyJSONError(w http.ResponseWriter, status int, code string) {
-	writeJSON(w, status, map[string]any{"error": code, "detail": code})
+	writeJSON(w, status, policyErrorResponse{Error: code, Detail: code})
 }

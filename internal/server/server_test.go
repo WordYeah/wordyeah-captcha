@@ -725,3 +725,324 @@ func TestWidgetJSGzipAndETag304(t *testing.T) {
 		t.Fatalf("HEAD gzip failed: code=%d ce=%q len=%d", recHead.Code, recHead.Header().Get("Content-Encoding"), recHead.Body.Len())
 	}
 }
+
+func solvePowV2Challenge(t testing.TB, ch map[string]any) string {
+	t.Helper()
+	salt := ch["salt"].(string)
+	count := int(ch["count"].(float64))
+	subMax := int(ch["submax"].(float64))
+	rawChallenges := ch["challenges"].([]any)
+	if len(rawChallenges) != count {
+		t.Fatalf("pow-v2 challenges len=%d want %d", len(rawChallenges), count)
+	}
+	challenges := make([]string, count)
+	solutions := make([]int, count)
+	for i := 0; i < count; i++ {
+		target := rawChallenges[i].(string)
+		challenges[i] = target
+		solved := false
+		prefix := salt + ":" + strconv.Itoa(i) + ":"
+		for sol := 0; sol <= subMax; sol++ {
+			if testSHA256Hex(prefix+strconv.Itoa(sol)) == target {
+				solutions[i] = sol
+				solved = true
+				break
+			}
+		}
+		if !solved {
+			t.Fatalf("could not solve pow-v2 sub-puzzle %d (submax=%d)", i, subMax)
+		}
+	}
+	b, err := json.Marshal(map[string]any{
+		"algorithm":  ch["algorithm"],
+		"provider":   wycrypto.ProviderPowV2,
+		"version":    2,
+		"salt":       salt,
+		"count":      count,
+		"submax":     subMax,
+		"challenges": challenges,
+		"solutions":  solutions,
+		"signature":  ch["signature"],
+	})
+	if err != nil {
+		t.Fatalf("marshal pow-v2 token: %v", err)
+	}
+	return base64.StdEncoding.EncodeToString(b)
+}
+
+func TestHTTPPowV2IssueAndVerify(t *testing.T) {
+	cfg := &config.Config{
+		Bind:           "127.0.0.1:0",
+		HMACSecret:     "hmac-pow-v2-http-test",
+		TrustedProxies: []string{"127.0.0.1", "::1"},
+		Sitekeys: []config.SitekeyConfig{
+			{
+				Sitekey:            "wy_pow_v2",
+				Secret:             "sec_pow_v2",
+				Provider:           wycrypto.ProviderPowV2,
+				AllowedOrigins:     []string{"https://example.com"},
+				MaxNumber:          1000,
+				Difficulty:         2,
+				TTLSeconds:         120,
+				RateLimitPerMinute: 60,
+			},
+			{
+				Sitekey:            "wy_other",
+				Secret:             "sec_other",
+				Provider:           wycrypto.ProviderPowV2,
+				AllowedOrigins:     []string{"https://other.example"},
+				MaxNumber:          1000,
+				Difficulty:         2,
+				TTLSeconds:         120,
+				RateLimitPerMinute: 60,
+			},
+		},
+	}
+	if err := cfg.Finalize(); err != nil {
+		t.Fatalf("cfg.Finalize: %v", err)
+	}
+	kr, err := wycrypto.NewKeyRing(cfg.HMACSecret, nil)
+	if err != nil {
+		t.Fatalf("NewKeyRing: %v", err)
+	}
+	ms := store.NewMemoryStore(time.Minute)
+	defer ms.Close()
+	srv := New(cfg, wycrypto.NewService(kr), ms, adaptive.NewLimiter(), metrics.NewRegistry())
+
+	issuePowV2 := func() map[string]any {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/v1/public/challenge/issue", strings.NewReader(`{"sitekey":"wy_pow_v2"}`))
+		req.RemoteAddr = "198.51.100.70:44321"
+		req.Header.Set("Origin", "https://example.com")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+		req.Header.Set("Accept", "application/json, */*")
+		req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("pow-v2 issue status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		if cl := rec.Header().Get("Content-Length"); cl != strconv.Itoa(rec.Body.Len()) {
+			t.Fatalf("pow-v2 issue Content-Length=%q want %d", cl, rec.Body.Len())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode pow-v2 issue: %v", err)
+		}
+		if out["provider"] != wycrypto.ProviderPowV2 {
+			t.Fatalf("expected provider=%s, got %v", wycrypto.ProviderPowV2, out["provider"])
+		}
+		return out
+	}
+
+	// 1. Issue & solve all K sub-puzzles.
+	issued := issuePowV2()
+	ch := issued["challenge"].(map[string]any)
+	if int(ch["count"].(float64)) != 4 {
+		t.Fatalf("expected count=4 sub-puzzles, got %v", ch["count"])
+	}
+	tok := solvePowV2Challenge(t, ch)
+
+	// 2. Cross-site attempt with wy_other secret must be rejected without burning the token.
+	crossForm := url.Values{"secret": {"sec_other"}, "response": {tok}}
+	crossReq := httptest.NewRequest(http.MethodPost, "/v1/siteverify", strings.NewReader(crossForm.Encode()))
+	crossReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	crossRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(crossRec, crossReq)
+	var crossRes map[string]any
+	_ = json.Unmarshal(crossRec.Body.Bytes(), &crossRes)
+	if crossRes["success"] != false || crossRes["reason"] != "sitekey_mismatch" {
+		t.Fatalf("expected sitekey_mismatch for cross-site pow-v2 token, got %+v", crossRes)
+	}
+
+	// 3. First /v1/siteverify (form-urlencoded) must succeed.
+	form := url.Values{"secret": {"sec_pow_v2"}, "response": {tok}}
+	verReq1 := httptest.NewRequest(http.MethodPost, "/v1/siteverify", strings.NewReader(form.Encode()))
+	verReq1.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	verRec1 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(verRec1, verReq1)
+	if verRec1.Code != http.StatusOK {
+		t.Fatalf("pow-v2 verify 1 status=%d body=%s", verRec1.Code, verRec1.Body.String())
+	}
+	if cl := verRec1.Header().Get("Content-Length"); cl != strconv.Itoa(verRec1.Body.Len()) {
+		t.Fatalf("pow-v2 verify Content-Length=%q want %d", cl, verRec1.Body.Len())
+	}
+	var vr1 map[string]any
+	if err := json.Unmarshal(verRec1.Body.Bytes(), &vr1); err != nil {
+		t.Fatalf("decode pow-v2 verify 1: %v", err)
+	}
+	if vr1["success"] != true || vr1["provider"] != wycrypto.ProviderPowV2 {
+		t.Fatalf("pow-v2 verify 1 expected success=true provider=%s, got %+v", wycrypto.ProviderPowV2, vr1)
+	}
+
+	// 4. Second /v1/siteverify with the same token must be rejected as replay.
+	verReq2 := httptest.NewRequest(http.MethodPost, "/v1/siteverify", strings.NewReader(form.Encode()))
+	verReq2.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	verRec2 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(verRec2, verReq2)
+	var vr2 map[string]any
+	if err := json.Unmarshal(verRec2.Body.Bytes(), &vr2); err != nil {
+		t.Fatalf("decode pow-v2 verify 2: %v", err)
+	}
+	if vr2["success"] != false || vr2["reason"] != "challenge_replayed_or_unknown" {
+		t.Fatalf("pow-v2 replay expected challenge_replayed_or_unknown, got %+v", vr2)
+	}
+	codes, _ := vr2["error-codes"].([]any)
+	if len(codes) != 1 || codes[0] != "timeout-or-duplicate" {
+		t.Fatalf("pow-v2 replay expected [timeout-or-duplicate], got %+v", codes)
+	}
+
+	// 5. JSON verify using captcha_token alias also works end-to-end.
+	issued2 := issuePowV2()
+	tok2 := solvePowV2Challenge(t, issued2["challenge"].(map[string]any))
+	jsonBody, _ := json.Marshal(map[string]any{
+		"secret":          "sec_pow_v2",
+		"captcha_token":   tok2,
+		"remoteip":        "203.0.113.9",
+		"idempotency_key": "idem-pow-v2-1",
+	})
+	verReq3 := httptest.NewRequest(http.MethodPost, "/v1/siteverify", bytes.NewReader(jsonBody))
+	verReq3.Header.Set("Content-Type", "application/json")
+	verRec3 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(verRec3, verReq3)
+	var vr3 map[string]any
+	_ = json.Unmarshal(verRec3.Body.Bytes(), &vr3)
+	if vr3["success"] != true || vr3["provider"] != wycrypto.ProviderPowV2 {
+		t.Fatalf("pow-v2 JSON verify expected success=true, got %+v", vr3)
+	}
+}
+
+type benchNoopReplayStore struct{}
+
+func (benchNoopReplayStore) Consume(context.Context, string, time.Duration) (bool, error) {
+	return true, nil
+}
+func (benchNoopReplayStore) Ping(context.Context) error { return nil }
+func (benchNoopReplayStore) Name() string               { return "noop" }
+func (benchNoopReplayStore) Close() error               { return nil }
+
+func newBenchServer(b *testing.B) *Server {
+	b.Helper()
+	cfg := &config.Config{
+		Bind:           "127.0.0.1:0",
+		HMACSecret:     "bench-hmac-secret-key",
+		TrustedProxies: []string{"127.0.0.1", "::1"},
+		IPWhitelist:    []string{"127.0.0.1"},
+		Sitekeys: []config.SitekeyConfig{
+			{
+				Sitekey:            "wy_bench",
+				Secret:             "sec_bench",
+				Provider:           wycrypto.ProviderAltcha,
+				AllowedOrigins:     []string{"https://example.com"},
+				MaxNumber:          1000,
+				Difficulty:         2,
+				TTLSeconds:         300,
+				RateLimitPerMinute: 1000000,
+			},
+		},
+	}
+	if err := cfg.Finalize(); err != nil {
+		b.Fatalf("cfg.Finalize: %v", err)
+	}
+	kr, err := wycrypto.NewKeyRing(cfg.HMACSecret, nil)
+	if err != nil {
+		b.Fatalf("NewKeyRing: %v", err)
+	}
+	return New(cfg, wycrypto.NewService(kr), benchNoopReplayStore{}, adaptive.NewLimiter(), metrics.NewRegistry())
+}
+
+func BenchmarkHTTPIssue(b *testing.B) {
+	srv := newBenchServer(b)
+	handler := srv.Handler()
+	payload := []byte(`{"sitekey":"wy_bench"}`)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/v1/public/challenge/issue", bytes.NewReader(payload))
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set("Origin", "https://example.com")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			b.Fatalf("issue status=%d body=%s", rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func BenchmarkHTTPVerify(b *testing.B) {
+	srv := newBenchServer(b)
+	handler := srv.Handler()
+
+	// Issue and solve one challenge upfront.
+	issueReq := httptest.NewRequest(http.MethodPost, "/v1/public/challenge/issue", strings.NewReader(`{"sitekey":"wy_bench"}`))
+	issueReq.RemoteAddr = "127.0.0.1:12345"
+	issueReq.Header.Set("Origin", "https://example.com")
+	issueRec := httptest.NewRecorder()
+	handler.ServeHTTP(issueRec, issueReq)
+	if issueRec.Code != http.StatusOK {
+		b.Fatalf("bench setup issue failed: %d", issueRec.Code)
+	}
+	var issued map[string]any
+	if err := json.Unmarshal(issueRec.Body.Bytes(), &issued); err != nil {
+		b.Fatalf("bench setup decode: %v", err)
+	}
+	ch := issued["challenge"].(map[string]any)
+	salt := ch["salt"].(string)
+	target := ch["challenge"].(string)
+	maxNum := int(ch["maxnumber"].(float64))
+	var tok string
+	for n := 0; n <= maxNum; n++ {
+		if testSHA256Hex(salt+strconv.Itoa(n)) == target {
+			raw, _ := json.Marshal(map[string]any{
+				"algorithm": ch["algorithm"],
+				"challenge": target,
+				"number":    n,
+				"salt":      salt,
+				"signature": ch["signature"],
+			})
+			tok = base64.StdEncoding.EncodeToString(raw)
+			break
+		}
+	}
+	if tok == "" {
+		b.Fatalf("bench setup could not solve altcha")
+	}
+
+	jsonBody, _ := json.Marshal(map[string]any{
+		"secret":   "sec_bench",
+		"response": tok,
+		"remoteip": "203.0.113.5",
+	})
+	formBody := []byte(url.Values{"secret": {"sec_bench"}, "response": {tok}, "remoteip": {"203.0.113.5"}}.Encode())
+
+	b.Run("JSON", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			req := httptest.NewRequest(http.MethodPost, "/v1/siteverify", bytes.NewReader(jsonBody))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				b.Fatalf("verify JSON status=%d body=%s", rec.Code, rec.Body.String())
+			}
+		}
+	})
+
+	b.Run("Form", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			req := httptest.NewRequest(http.MethodPost, "/v1/siteverify", bytes.NewReader(formBody))
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				b.Fatalf("verify Form status=%d body=%s", rec.Code, rec.Body.String())
+			}
+		}
+	})
+}
