@@ -1,1 +1,379 @@
-(function(g,d){var I={},Q=0,A=(n,k,v)=>n.setAttribute(k,v),L=s=>(s||"").toLowerCase(),DK=p=>p+"{--a:var(--wy-accent,#5b7cfa);--m:var(--wy-muted,#9aa3b8);--b:var(--wy-border,#232a3d);background:var(--wy-bg,#141824);color:var(--wy-fg,#edf0f7)}",CS=".wyc button{all:unset;gap:10px;cursor:pointer}.wyc,.wyc *{box-sizing:border-box;font-weight:400;box-shadow:none}.wyc,.wyc button,.wyi{display:flex;align-items:center}.wyc{--a:var(--wy-accent,#3858e9);--m:var(--wy-muted,#8b91a0);--b:var(--wy-border,#e5e5ea);justify-content:space-between;gap:12px;width:100%;padding:11px 14px;margin:0 0 12px;border:1px solid var(--b);border-radius:var(--wy-radius,8px);background:var(--wy-bg,#fff);color:var(--wy-fg,#1c1e26);font-family:inherit;font-size:14px}.wyc[s=err]{border-color:#d22}.wyc button:focus-visible{outline:2px solid var(--a);outline-offset:2px}.wyi{width:18px;height:18px;border-radius:4px;border:1.5px solid var(--m);justify-content:center;font-size:11px}.wyc[s=idle]:hover .wyi{border-color:var(--a)}:not([s=idle]) .wyi{border-radius:50%;border-color:currentColor}[s=busy] .wyi{border-color:var(--b);border-top-color:var(--a);animation:wys 1s infinite}[s=ok] .wyi{color:#16a34a}[s=dg] .wyi{color:#b50}[s=err] .wyi{color:#d22}[s=ok] .wyi::after{content:'✓'}[s=dg] .wyi::after,[s=err] .wyi::after{content:'!'}.wyb{font-size:12px;color:var(--m)}@keyframes wys{to{rotate:360deg}}"+DK(".wyc[t=dark]")+"@media(prefers-color-scheme:dark){"+DK(".wyc[t=auto]")+"}",post=(u,b)=>fetch(u,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(b)}),tk=()=>new Promise(r=>setTimeout(r,0));async function core(c,ms,y){var cs=crypto?.subtle;if(!cs)throw{code:"webcrypto_unavailable"};var te=new TextEncoder,end=Date.now()+ms,sh=s=>cs.digest("SHA-256",te.encode(s)).then(b=>[...new Uint8Array(b)].map(x=>(x+256).toString(16).slice(1)).join("")),cap=c.provider=="cap"||!(""+c.version).indexOf("cap"),sl=c.salt||"",tg=c.challenge||"",t=c.token||tg,sg=""+c.signature,df=+c.difficulty||4,pf="0".repeat(df),mx=cap?1/0:+c.maxnumber||5e4;for(var i=0;i<=mx;i++){if(i&&!(i%2e3)){if(Date.now()>=end)throw{code:"timeout"};if(y)await y()}var h=await sh(cap?t+":"+sl+":"+i:sl+i);if(cap?!h.indexOf(pf):h==tg)return btoa(JSON.stringify(cap?{token:t,salt:sl,difficulty:df,expires_at:+c.expires_at,signature:sg,nonce:i}:{algorithm:"SHA-256",challenge:tg,number:i,salt:sl,signature:sg}))}throw{code:"unsolved"}}var W=(c,ms)=>g.Worker&&g.Blob?new Promise((r,j)=>{var u,w,t,x=()=>{clearTimeout(t);w?.terminate();u&&URL.revokeObjectURL(u)};try{u=URL.createObjectURL(new Blob(["onmessage=async e=>{try{postMessage([await("+core+")(...e.data)])}catch(k){postMessage([0,k?.code?k:1])}}"]));w=new Worker(u);t=setTimeout(()=>(x(),j({code:"timeout"})),ms);w.onmessage=e=>{x();e.data[0]?r(e.data[0]):j(e.data[1])};w.onerror=()=>(x(),j(1));w.postMessage([c,ms])}catch{x();j(1)}}):Promise.reject(1),solve=(c,o={})=>{var ms=+o.timeoutMs||5e3;return W(c,ms).catch(e=>e==1?core(c,ms,tk):Promise.reject(e))};function render(el,o={}){el=typeof el=="string"?d.querySelector(el):el;if(!el)return null;var G=k=>o[k]??el.getAttribute("data-"+k.replace(/[A-Z]/g,m=>"-"+L(m))),nc=G("nonce");if(!d.getElementById("wy-s")&&d.head){var s0=d.createElement("style");s0.id="wy-s";nc&&A(s0,"nonce",nc);s0.textContent=CS;d.head.appendChild(s0)}var lg=L(G("lang")||"auto"),z=lg=="auto"?!L(d.documentElement?.lang||g.navigator?.language||"zh").indexOf("zh"):lg=="zh",T=(z?"点击验证|验证中|验证已通过|失败，重试|兼容验证|无言验证":"Click to verify|Verifying|Verified|Failed, retry|Fallback|WordYeah").split("|"),th=L(G("theme")),md=L(G("mode")||(o.auto||G("auto")=="true"?"auto":"")),id="wyc-"+(++Q),sk=G("sitekey")||"",ep=G("endpoint")||G("issueUrl")||"/v1/public/challenge/issue",dep=G("degradeEndpoint")||ep.replace("issue","degrade"),nm=G("inputName")||"wordyeah-token",br=G("brand")??T[5],ms=+G("timeoutMs")||5e3;th=="light"||th=="dark"||(th="auto");md=="auto"||md=="invisible"||(md="checkbox");el.style.display=md=="invisible"?"none":"block";el.style.width="100%";el.innerHTML='<div class="wy-challenge wyc" t="'+th+'" m="'+md+'"><button type=button><i class=wyi></i><span role="status" aria-live="polite"></span></button><span class=wyb><span></span></span><input type=hidden></div>';var b=el.firstChild,[u,bd,f]=b.children,st=u.lastChild,B=0,P0="altcha",em=(n,x)=>el.dispatchEvent(new CustomEvent("wordyeah:"+n,{detail:x,bubbles:!0})),ss=(k,t,x)=>{A(b,"s",k);st.textContent=t;u.disabled=!!x;A(u,"aria-busy",k=="busy")};ss("idle",T[0]);br?bd.lastChild.textContent=br:bd.style.display="none";f.name=nm;async function deg(r){var m={id,sitekey:sk,reason:r,degraded:!0};ss("dg",T[4]);dep&&g.fetch&&await post(dep,{sitekey:sk,provider:P0,reason:r}).catch(()=>{});r=="timeout"&&o.onTimeout?.(m);o.onDegrade?.(m);em("degrade",m)}async function run(){if(B)return;B=1;ss("busy",T[1],1);try{var r=await post(ep,{sitekey:sk});if(!r.ok)throw{code:r.status};var j=await r.json(),ch=j.challenge?.salt?j.challenge:j;P0=""+(ch.provider||j.provider||"altcha");var tok=await solve(ch,{timeoutMs:ms});f.value=tok;ss("ok",T[2],1);o.onSuccess?.(tok,{id,provider:P0});o.callback?.(tok);em("verified",{id,token:tok})}catch(e){var c=""+(e?.code||"err");c=="timeout"||c=="webcrypto_unavailable"?await deg(c):(ss("err",T[3]),o.onError?.(e),em("error",{id,error:c}))}finally{B=0}}u.addEventListener("click",run);I[id]=()=>{B=0;f.value="";ss("idle",T[0])};md!="checkbox"&&run();return id}var init=()=>d.querySelectorAll("[data-wordyeah-challenge]").forEach(n=>n._wy||(n._wy=1,render(n)));g.wordyeahChallenge={render,reset:id=>I[id]?.(),solve};d.readyState[0]=="l"?d.addEventListener("DOMContentLoaded",init):init()})(window,document);
+(function (g, d) {
+  var INSTANCES = {};
+  var seq = 0;
+  var NODE_CN = "https://captcha.wenpai.net/";
+  var NODE_GL = "https://captcha.wuyan.org/";
+
+  var setAttr = function (n, k, v) { n.setAttribute(k, v); };
+  var lower = function (s) { return (s || "").toLowerCase(); };
+  var darkRule = function (sel) {
+    return sel + "{--a:var(--wy-accent,#5b7cfa);--m:var(--wy-muted,#9aa3b8);--b:var(--wy-border,#232a3d);background:var(--wy-bg,#141824);color:var(--wy-fg,#edf0f7)}";
+  };
+
+  var CSS =
+    ".wyc button{all:unset;gap:10px;cursor:pointer}" +
+    ".wyc,.wyc *{box-sizing:border-box;font-weight:400;box-shadow:none}" +
+    ".wyc,.wyc button,.wyi{display:flex;align-items:center}" +
+    ".wyc{--a:var(--wy-accent,#3858e9);--m:var(--wy-muted,#8b91a0);--b:var(--wy-border,#e5e5ea);justify-content:space-between;gap:12px;width:100%;padding:11px 14px;margin:0 0 12px;border:1px solid var(--b);border-radius:var(--wy-radius,8px);background:var(--wy-bg,#fff);color:var(--wy-fg,#1c1e26);font-family:inherit;font-size:14px}" +
+    ".wyc[s=err]{border-color:#d22}" +
+    ".wyc button:focus-visible{outline:2px solid var(--a);outline-offset:2px;border-radius:4px}" +
+    ".wyi{width:18px;height:18px;border-radius:4px;border:1.5px solid var(--m);justify-content:center;font-size:11px}" +
+    ".wyc[s=idle]:hover .wyi{border-color:var(--a)}" +
+    ":not([s=idle]) .wyi{border-radius:50%;border-color:currentColor}" +
+    "[s=busy] .wyi{border-color:var(--b);border-top-color:var(--a);animation:wys 1s infinite}" +
+    "[s=ok] .wyi{color:#16a34a}[s=dg] .wyi{color:#b50}[s=err] .wyi{color:#d22}" +
+    "[s=ok] .wyi::after{content:'✓'}[s=dg] .wyi::after,[s=err] .wyi::after{content:'!'}" +
+    ".wyb{font-size:12px;color:var(--m)}@keyframes wys{to{rotate:360deg}}" +
+    darkRule(".wyc[t=dark]") +
+    "@media(prefers-color-scheme:dark){" + darkRule(".wyc[t=auto]") + "}";
+
+  var tick = function () { return new Promise(function (r) { setTimeout(r, 0); }); };
+
+  function resolveFallback(ep, explicit) {
+    if (explicit) return explicit;
+    if (ep.indexOf(NODE_CN) === 0) return NODE_GL + ep.slice(NODE_CN.length);
+    if (ep.indexOf(NODE_GL) === 0) return NODE_CN + ep.slice(NODE_GL.length);
+    return "";
+  }
+
+  function postJson(url, body, timeoutMs, keepalive) {
+    var opts = {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    };
+    if (keepalive) opts.keepalive = true;
+    var ac = typeof g.AbortController === "function" ? new g.AbortController() : null;
+    if (ac) opts.signal = ac.signal;
+    if (!timeoutMs || timeoutMs <= 0) return g.fetch(url, opts);
+    return new Promise(function (resolve, reject) {
+      var done = false;
+      var timer = setTimeout(function () {
+        if (done) return;
+        done = true;
+        if (ac) { try { ac.abort(); } catch (_) {} }
+        reject({ code: "timeout", retryable: true });
+      }, timeoutMs);
+      Promise.resolve()
+        .then(function () { return g.fetch(url, opts); })
+        .then(
+          function (res) {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            resolve(res);
+          },
+          function (err) {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            reject(err && err.name === "AbortError" ? { code: "timeout", retryable: true } : err);
+          }
+        );
+    });
+  }
+
+  async function issueChallenge(ep, fep, payload, timeoutMs) {
+    async function attempt(url) {
+      var res = await postJson(url, payload, timeoutMs);
+      if (!res || !res.ok) {
+        var st = res ? res.status : 0;
+        var retryable = st >= 500 || !st;
+        throw { code: retryable ? "http_" + (st || "err") : String(st), status: st, retryable: retryable };
+      }
+      return res.json();
+    }
+    try {
+      return await attempt(ep);
+    } catch (err) {
+      var retryable = !err || err.code === "timeout" || err.retryable || !err.status;
+      if (retryable && fep && fep !== ep) {
+        return await attempt(fep);
+      }
+      throw err;
+    }
+  }
+
+  async function core(c, ms, yieldFn) {
+    var cs = typeof crypto !== "undefined" && crypto && crypto.subtle;
+    if (!cs) throw { code: "webcrypto_unavailable" };
+    var te = new TextEncoder();
+    var end = Date.now() + ms;
+    var sha = function (s) {
+      return cs.digest("SHA-256", te.encode(s)).then(function (b) {
+        var a = new Uint8Array(b);
+        var out = "";
+        for (var k = 0; k < a.length; k++) out += (a[k] + 256).toString(16).slice(1);
+        return out;
+      });
+    };
+    var isCap = c.provider === "cap" || String(c.version || "").indexOf("cap") === 0;
+    var sl = c.salt || "";
+    var tg = c.challenge || "";
+    var tk = c.token || tg;
+    var sg = String(c.signature || "");
+    var df = +c.difficulty || 4;
+    var pf = "0".repeat(df);
+    var mx = isCap ? Infinity : +c.maxnumber || 50000;
+    for (var i = 0; i <= mx; i++) {
+      if (i && i % 2000 === 0) {
+        if (Date.now() >= end) throw { code: "timeout" };
+        if (yieldFn) await yieldFn();
+      }
+      var h = await sha(isCap ? tk + ":" + sl + ":" + i : sl + i);
+      if (isCap ? h.indexOf(pf) === 0 : h === tg) {
+        return btoa(
+          JSON.stringify(
+            isCap
+              ? { token: tk, salt: sl, difficulty: df, expires_at: +c.expires_at, signature: sg, nonce: i }
+              : { algorithm: "SHA-256", challenge: tg, number: i, salt: sl, signature: sg }
+          )
+        );
+      }
+    }
+    throw { code: "unsolved" };
+  }
+
+  function solveInWorker(c, ms) {
+    if (!(g.Worker && g.Blob && g.URL && g.URL.createObjectURL)) {
+      return Promise.reject(1);
+    }
+    return new Promise(function (resolve, reject) {
+      var url, worker, timer, cleaned = false;
+      function cleanup() {
+        if (cleaned) return;
+        cleaned = true;
+        clearTimeout(timer);
+        if (worker) {
+          try { worker.terminate(); } catch (_) {}
+          worker = null;
+        }
+        if (url) {
+          try { g.URL.revokeObjectURL(url); } catch (_) {}
+          url = null;
+        }
+      }
+      try {
+        var body = "onmessage=async function(e){try{postMessage([await(" + core.toString() + ")(e.data[0],e.data[1])])}catch(k){postMessage([0,k&&k.code?k:1])}}";
+        url = g.URL.createObjectURL(new g.Blob([body], { type: "application/javascript" }));
+        worker = new g.Worker(url);
+        timer = setTimeout(function () {
+          cleanup();
+          reject({ code: "timeout" });
+        }, ms);
+        worker.onmessage = function (e) {
+          cleanup();
+          if (e && e.data && e.data[0]) resolve(e.data[0]);
+          else reject(e && e.data ? e.data[1] : 1);
+        };
+        worker.onerror = function () {
+          cleanup();
+          reject(1);
+        };
+        worker.postMessage([c, ms]);
+      } catch (_) {
+        cleanup();
+        reject(1);
+      }
+    });
+  }
+
+  function solve(c, o) {
+    var ms = +(o && o.timeoutMs) || 5000;
+    return solveInWorker(c, ms).catch(function (e) {
+      return e === 1 ? core(c, ms, tick) : Promise.reject(e);
+    });
+  }
+
+  function render(el, o) {
+    o = o || {};
+    el = typeof el === "string" ? d.querySelector(el) : el;
+    if (!el) return null;
+
+    var getOpt = function (k) {
+      return o[k] !== undefined
+        ? o[k]
+        : el.getAttribute("data-" + k.replace(/[A-Z]/g, function (m) { return "-" + lower(m); }));
+    };
+
+    var nonce = getOpt("nonce");
+    if (!d.getElementById("wy-s") && d.head) {
+      var s0 = d.createElement("style");
+      s0.id = "wy-s";
+      if (nonce) setAttr(s0, "nonce", nonce);
+      s0.textContent = CSS;
+      d.head.appendChild(s0);
+    }
+
+    var lg = lower(getOpt("lang") || "auto");
+    var isZh = lg === "auto"
+      ? lower((d.documentElement && d.documentElement.lang) || (g.navigator && g.navigator.language) || "zh").indexOf("zh") === 0
+      : lg === "zh";
+    var T = (isZh
+      ? "点击验证|验证中|验证已通过|失败，重试|兼容验证|无言验证|需 HTTPS 环境（已降级）"
+      : "Click to verify|Verifying|Verified|Failed, retry|Fallback|WordYeah|HTTPS required (degraded)"
+    ).split("|");
+
+    var theme = lower(getOpt("theme"));
+    if (theme !== "light" && theme !== "dark") theme = "auto";
+
+    var mode = lower(getOpt("mode") || (o.auto || getOpt("auto") === "true" ? "auto" : ""));
+    if (mode !== "auto" && mode !== "invisible") mode = "checkbox";
+
+    var id = "wyc-" + (++seq);
+    var sk = getOpt("sitekey") || "";
+    var ep = getOpt("endpoint") || getOpt("issueUrl") || "/v1/public/challenge/issue";
+    var fep = resolveFallback(ep, getOpt("fallbackEndpoint") || "");
+    var dep = getOpt("degradeEndpoint") || ep.replace("issue", "degrade");
+    var inputName = getOpt("inputName") || "wordyeah-token";
+    var wl = getOpt("whitelabel") === "true" || o.whitelabel === true;
+    var brand = wl ? "" : (getOpt("brand") != null ? getOpt("brand") : T[5]);
+    var rawMs = +getOpt("timeoutMs");
+    var fetchMs = rawMs > 0 ? rawMs : 3500;
+    var solveMs = rawMs > 0 ? rawMs : 5000;
+    var failClosed = getOpt("failClosed") === "true" || o.failClosed === true;
+    var reqProvider = getOpt("provider") || "";
+
+    el.style.display = mode === "invisible" ? "none" : "block";
+    el.style.width = "100%";
+    el.innerHTML =
+      '<div class="wy-challenge wyc" t="' + theme + '" m="' + mode + '">' +
+      '<button type="button" tabindex="0"><i class="wyi" aria-hidden="true"></i><span role="status" aria-live="polite"></span></button>' +
+      '<span class="wyb"><span></span></span>' +
+      '<input type="hidden">' +
+      "</div>";
+
+    var card = el.firstChild;
+    var btn = card.children[0];
+    var badge = card.children[1];
+    var field = card.children[2];
+    var statusEl = btn.lastChild;
+    var busy = false;
+    var provider = reqProvider || "altcha";
+
+    function emit(name, detail) {
+      el.dispatchEvent(new g.CustomEvent("wordyeah:" + name, { detail: detail, bubbles: true }));
+    }
+
+    function setState(st, text, disabled) {
+      setAttr(card, "s", st);
+      statusEl.textContent = text;
+      btn.disabled = !!disabled;
+      setAttr(btn, "aria-busy", st === "busy");
+    }
+
+    function isInsecure() {
+      return g.isSecureContext === false || !g.crypto || !g.crypto.subtle;
+    }
+
+    setState("idle", T[0], false);
+    if (brand) badge.lastChild.textContent = brand;
+    else badge.style.display = "none";
+    field.name = inputName;
+
+    async function degrade(reason, msg) {
+      var meta = { id: id, sitekey: sk, reason: reason, degraded: true };
+      setState("dg", msg || T[4], false);
+      if (dep) {
+        var payload = { sitekey: sk, provider: provider, reason: reason };
+        if (g.fetch) {
+          await postJson(dep, payload, 2000, true).catch(function () {});
+        } else if (g.navigator && typeof g.navigator.sendBeacon === "function" && g.Blob) {
+          try {
+            g.navigator.sendBeacon(dep, new g.Blob([JSON.stringify(payload)], { type: "application/json" }));
+          } catch (_) {}
+        }
+      }
+      if (reason === "timeout" && o.onTimeout) o.onTimeout(meta);
+      if (o.onDegrade) o.onDegrade(meta);
+      emit("degraded", meta);
+      emit("degrade", meta);
+    }
+
+    async function run() {
+      if (busy) return;
+      if (isInsecure()) {
+        if (failClosed) {
+          setState("err", T[6], false);
+          if (o.onError) o.onError({ code: "insecure_context" });
+          emit("error", { id: id, error: "insecure_context" });
+        } else {
+          await degrade("insecure_context", T[6]);
+        }
+        return;
+      }
+      busy = true;
+      setState("busy", T[1], true);
+      try {
+        var reqBody = reqProvider ? { sitekey: sk, provider: reqProvider } : { sitekey: sk };
+        var data = await issueChallenge(ep, fep, reqBody, fetchMs);
+        var ch = data && data.challenge && data.challenge.salt ? data.challenge : data;
+        provider = String((ch && ch.provider) || (data && data.provider) || provider || "altcha");
+        var tok = await solve(ch, { timeoutMs: solveMs });
+        field.value = tok;
+        setState("ok", T[2], true);
+        if (o.onSuccess) o.onSuccess(tok, { id: id, provider: provider });
+        if (o.callback) o.callback(tok);
+        emit("verified", { id: id, token: tok });
+      } catch (e) {
+        var code = e && e.code ? String(e.code) : "network_error";
+        var canDegrade =
+          !failClosed &&
+          (code === "timeout" ||
+            code === "webcrypto_unavailable" ||
+            code === "insecure_context" ||
+            code === "network_error" ||
+            !!(e && e.retryable));
+        if (canDegrade) {
+          await degrade(code);
+        } else {
+          setState("err", T[3], false);
+          if (o.onError) o.onError(e);
+          emit("error", { id: id, error: code });
+        }
+      } finally {
+        busy = false;
+      }
+    }
+
+    btn.addEventListener("click", run);
+    btn.addEventListener("keydown", function (e) {
+      if (e && (e.key === "Enter" || e.key === " ")) {
+        if (e.preventDefault) e.preventDefault();
+        run();
+      }
+    });
+
+    INSTANCES[id] = function () {
+      busy = false;
+      field.value = "";
+      setState("idle", T[0], false);
+    };
+
+    if (isInsecure()) {
+      run();
+    } else if (mode !== "checkbox") {
+      run();
+    }
+
+    return id;
+  }
+
+  var init = function () {
+    d.querySelectorAll("[data-wordyeah-challenge]").forEach(function (n) {
+      if (!n._wy) {
+        n._wy = 1;
+        render(n);
+      }
+    });
+  };
+
+  g.wordyeahChallenge = {
+    render: render,
+    reset: function (id) { if (INSTANCES[id]) INSTANCES[id](); },
+    solve: solve
+  };
+
+  if (d.readyState[0] === "l") d.addEventListener("DOMContentLoaded", init);
+  else init();
+})(window, document);

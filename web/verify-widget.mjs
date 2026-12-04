@@ -11,22 +11,29 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const widgetPath = path.resolve(__dirname, "wordyeah-challenge.js");
 const minPath = path.resolve(__dirname, "wordyeah-challenge.min.js");
 
-const MAX_RAW_BYTES = 8192;
-const MAX_GZIP_BYTES = 3072;
+const MAX_MIN_RAW_BYTES = 8704; // 8.5 KB
+const MAX_MIN_GZIP_BYTES = 4300; // 4.2 KB
+const MAX_SRC_RAW_BYTES = 16384; // 16 KB readable source
+const MAX_SRC_GZIP_BYTES = 6144; // 6 KB readable source
 
-function checkFileGates(filePath, label) {
+function checkFileGates(filePath, label, isMin) {
   const buf = fs.readFileSync(filePath);
   const src = buf.toString("utf8");
   const rawBytes = buf.length;
   const gzipBytes = zlib.gzipSync(buf, { level: 9 }).length;
+  const rawLimit = isMin ? MAX_MIN_RAW_BYTES : MAX_SRC_RAW_BYTES;
+  const gzipLimit = isMin ? MAX_MIN_GZIP_BYTES : MAX_SRC_GZIP_BYTES;
 
-  console.log(`[gate] ${label}: raw=${rawBytes} B (limit ${MAX_RAW_BYTES} B), gzip=${gzipBytes} B (limit ${MAX_GZIP_BYTES} B)`);
-  assert.ok(rawBytes <= MAX_RAW_BYTES, `${label} raw size ${rawBytes} exceeds ${MAX_RAW_BYTES}`);
-  assert.ok(gzipBytes <= MAX_GZIP_BYTES, `${label} gzip size ${gzipBytes} exceeds ${MAX_GZIP_BYTES}`);
+  console.log(`[gate] ${label}: raw=${rawBytes} B (limit ${rawLimit} B), gzip=${gzipBytes} B (limit ${gzipLimit} B)`);
+  assert.ok(rawBytes <= rawLimit, `${label} raw size ${rawBytes} exceeds ${rawLimit}`);
+  assert.ok(gzipBytes <= gzipLimit, `${label} gzip size ${gzipBytes} exceeds ${gzipLimit}`);
 
-  // Zero external URLs, zero WASM, zero cookie, zero external fonts
+  // Zero unexpected external URLs (only the two official failover origins allowed), zero WASM, zero cookie, zero external fonts
   assert.ok(!src.includes("http://"), `${label} must not contain http://`);
-  assert.ok(!src.includes("https://"), `${label} must not contain https://`);
+  const strippedOfficial = src
+    .replaceAll("https://captcha.wenpai.net/", "")
+    .replaceAll("https://captcha.wuyan.org/", "");
+  assert.ok(!strippedOfficial.includes("https://"), `${label} must not contain unexpected https:// URLs`);
   assert.ok(!src.includes("WebAssembly"), `${label} must not reference WebAssembly`);
   assert.ok(!src.includes("document.cookie"), `${label} must not touch document.cookie`);
   assert.ok(src.includes("font-family:inherit"), `${label} must use font-family:inherit`);
@@ -36,6 +43,9 @@ function checkFileGates(filePath, label) {
     "Blob",
     "Worker",
     "nonce",
+    "AbortController",
+    "isSecureContext",
+    'tabindex="0"',
     'role="status"',
     'aria-live="polite"',
     "aria-busy",
@@ -58,7 +68,7 @@ function sha256Hex(str) {
   return crypto.createHash("sha256").update(str, "utf8").digest("hex");
 }
 
-function createMockDom({ lang = "zh-CN", workerBehavior = "throw_csp" } = {}) {
+function createMockDom({ lang = "zh-CN", workerBehavior = "throw_csp", isSecureContext = true, hasCrypto = true } = {}) {
   const headChildren = [];
   const stylesById = new Map();
 
@@ -104,7 +114,6 @@ function createMockDom({ lang = "zh-CN", workerBehavior = "throw_csp" } = {}) {
       get: () => inner,
       set: (html) => {
         inner = html;
-        // Parse the known widget template structure deterministically
         const div = makeEl("div");
         const tMatch = html.match(/t="([^"]+)"/);
         const mMatch = html.match(/m="([^"]+)"/);
@@ -112,7 +121,9 @@ function createMockDom({ lang = "zh-CN", workerBehavior = "throw_csp" } = {}) {
         if (mMatch) div.setAttribute("m", mMatch[1]);
         div.setAttribute("s", "idle");
 
-        const btn = makeEl("button", { type: "button", "aria-busy": "false" });
+        const btnAttrs = { type: "button", "aria-busy": "false" };
+        if (html.includes('tabindex="0"')) btnAttrs.tabindex = "0";
+        const btn = makeEl("button", btnAttrs);
         const icon = makeEl("span", { class: "wyi", "aria-hidden": "true" });
         const status = makeEl("span", { class: "wy-challenge-status", role: "status", "aria-live": "polite" });
         btn.children = [icon, status];
@@ -165,34 +176,62 @@ function createMockDom({ lang = "zh-CN", workerBehavior = "throw_csp" } = {}) {
   }
 
   let workerCreated = 0;
+  let workerTerminated = 0;
   let workerRevoked = 0;
+  const blobRegistry = new Map();
+  let blobSeq = 0;
+
   class MockWorker {
-    constructor() {
+    constructor(blobUrl) {
       workerCreated++;
+      this._blobUrl = blobUrl;
       if (workerBehavior === "throw_csp") {
         throw new Error("Refused to create a worker from 'blob:...' because it violates CSP");
       }
     }
-    postMessage() {
+    postMessage(data) {
       if (workerBehavior === "error_event" && this.onerror) {
         setTimeout(() => this.onerror(new Error("worker failed")), 0);
+        return;
+      }
+      if (workerBehavior === "execute") {
+        const blob = blobRegistry.get(this._blobUrl);
+        const code = blob ? blob.parts.join("") : "";
+        const workerCtx = {
+          crypto: globalThis.crypto,
+          TextEncoder,
+          Uint8Array,
+          Promise,
+          Date,
+          JSON,
+          btoa: (s) => Buffer.from(s, "utf8").toString("base64"),
+          postMessage: (msg) => {
+            if (this.onmessage) this.onmessage({ data: msg });
+          }
+        };
+        vm.runInNewContext(code, workerCtx);
+        Promise.resolve().then(() => workerCtx.onmessage({ data }));
       }
     }
-    terminate() {}
+    terminate() {
+      workerTerminated++;
+    }
   }
 
   const sandbox = {
     console,
     setTimeout,
     clearTimeout,
+    AbortController: globalThis.AbortController,
     TextEncoder,
     Uint8Array,
     Promise,
     Date,
     JSON,
+    isSecureContext,
     btoa: (s) => Buffer.from(s, "utf8").toString("base64"),
     atob: (s) => Buffer.from(s, "base64").toString("utf8"),
-    crypto: globalThis.crypto,
+    crypto: hasCrypto ? globalThis.crypto : undefined,
     navigator: { language: lang },
     CustomEvent: MockCustomEvent,
     Blob: class MockBlob {
@@ -202,9 +241,14 @@ function createMockDom({ lang = "zh-CN", workerBehavior = "throw_csp" } = {}) {
       }
     },
     URL: {
-      createObjectURL: () => "blob:mock-worker",
-      revokeObjectURL: () => {
+      createObjectURL: (blob) => {
+        const u = `blob:mock-worker-${++blobSeq}`;
+        blobRegistry.set(u, blob);
+        return u;
+      },
+      revokeObjectURL: (u) => {
         workerRevoked++;
+        blobRegistry.delete(u);
       }
     },
     Worker: MockWorker,
@@ -218,21 +262,21 @@ function createMockDom({ lang = "zh-CN", workerBehavior = "throw_csp" } = {}) {
     document,
     makeEl,
     headChildren,
-    getWorkerStats: () => ({ workerCreated, workerRevoked })
+    getWorkerStats: () => ({ workerCreated, workerTerminated, workerRevoked })
   };
 }
 
-async function runRuntimeTests(src) {
+async function runRuntimeTests(src, label) {
+  const salt = "test-salt-altcha:";
+  const answer = 37;
+  const challengeHex = sha256Hex(salt + answer);
+
   // 1. ALTCHA & Cap.js live solve + CSP Worker fallback
   const env1 = createMockDom({ lang: "zh-CN", workerBehavior: "throw_csp" });
   vm.runInNewContext(src, env1.sandbox);
   const api = env1.sandbox.wordyeahChallenge;
   assert.ok(api && typeof api.solve === "function" && typeof api.render === "function" && typeof api.reset === "function");
 
-  // Live ALTCHA solve
-  const salt = "test-salt-altcha:";
-  const answer = 37;
-  const challengeHex = sha256Hex(salt + answer);
   const altchaToken = await api.solve({
     provider: "altcha",
     algorithm: "SHA-256",
@@ -246,8 +290,8 @@ async function runRuntimeTests(src) {
   assert.equal(altchaDecoded.challenge, challengeHex);
   assert.equal(altchaDecoded.signature, "sig-altcha-1");
   assert.ok(env1.getWorkerStats().workerCreated >= 1, "Worker should be attempted before CSP fallback");
+  assert.ok(env1.getWorkerStats().workerRevoked >= 1, "Blob URL must be revoked on CSP error");
 
-  // Live Cap.js solve
   const capToken = await api.solve({
     provider: "cap",
     token: "cap-tok-1",
@@ -261,6 +305,23 @@ async function runRuntimeTests(src) {
   assert.equal(capDecoded.difficulty, 2);
   const capHash = sha256Hex(`cap-tok-1:cap-salt-1:${capDecoded.nonce}`);
   assert.ok(capHash.startsWith("00"), `Cap hash ${capHash} must start with 00`);
+
+  // 1b. Inline Blob Web Worker real execution + cleanup (terminate & revokeObjectURL)
+  const envWorker = createMockDom({ lang: "en-US", workerBehavior: "execute" });
+  vm.runInNewContext(src, envWorker.sandbox);
+  const workerTok = await envWorker.sandbox.wordyeahChallenge.solve({
+    provider: "altcha",
+    algorithm: "SHA-256",
+    salt,
+    challenge: challengeHex,
+    maxnumber: 1000,
+    signature: "sig-worker-1"
+  }, { timeoutMs: 3000 });
+  assert.equal(JSON.parse(Buffer.from(workerTok, "base64").toString("utf8")).number, answer);
+  const wStats = envWorker.getWorkerStats();
+  assert.equal(wStats.workerCreated, 1, "Should create 1 inline Blob worker");
+  assert.equal(wStats.workerTerminated, 1, "Should terminate worker on completion");
+  assert.equal(wStats.workerRevoked, 1, "Should revoke Blob URL on completion");
 
   // Timeout rejection test
   let timedOutCode = null;
@@ -278,7 +339,7 @@ async function runRuntimeTests(src) {
   }
   assert.equal(timedOutCode, "timeout", "Unsolvable challenge must reject with timeout");
 
-  // 2. Render test: CSP nonce, theme, lang, brand, WCAG, and timeout degrade flow
+  // 2. Render test: CSP nonce, theme, lang, brand, WCAG, keyboard, and timeout degrade flow
   const env2 = createMockDom({ lang: "en-US", workerBehavior: "error_event" });
   const degradedPayloads = [];
   env2.sandbox.fetch = async (url, init) => {
@@ -315,17 +376,13 @@ async function runRuntimeTests(src) {
   let timeoutCbCalled = false;
   let degradeCbCalled = false;
   let degradeEvCalled = false;
-  elEn.addEventListener("wordyeah:degrade", () => {
-    degradeEvCalled = true;
-  });
+  let degradedEvDetail = null;
+  elEn.addEventListener("wordyeah:degrade", () => { degradeEvCalled = true; });
+  elEn.addEventListener("wordyeah:degraded", (ev) => { degradedEvDetail = ev.detail; });
 
   env2.sandbox.wordyeahChallenge.render(elEn, {
-    onTimeout: () => {
-      timeoutCbCalled = true;
-    },
-    onDegrade: () => {
-      degradeCbCalled = true;
-    }
+    onTimeout: () => { timeoutCbCalled = true; },
+    onDegrade: () => { degradeCbCalled = true; }
   });
 
   const styleNode = env2.document.getElementById("wy-s");
@@ -336,21 +393,22 @@ async function runRuntimeTests(src) {
   assert.equal(card.getAttribute("t"), "dark");
   assert.equal(card.getAttribute("m"), "checkbox");
   assert.equal(card.children[1].lastChild.textContent, "WordYeah");
+  assert.equal(card.firstChild.getAttribute("tabindex"), "0", "Trigger button must have tabindex=0");
   const statusEl = card.firstChild.lastChild;
   assert.equal(statusEl.getAttribute("role"), "status");
   assert.equal(statusEl.getAttribute("aria-live"), "polite");
 
-  // Trigger click -> should time out and degrade
   for (const fn of card.firstChild.listeners.get("click") || []) {
     await fn();
   }
   assert.equal(timeoutCbCalled, true, "onTimeout should fire on timeout");
   assert.equal(degradeCbCalled, true, "onDegrade should fire on timeout");
   assert.equal(degradeEvCalled, true, "wordyeah:degrade event should fire");
+  assert.equal(degradedEvDetail && degradedEvDetail.reason, "timeout", "wordyeah:degraded event should fire with reason");
   assert.equal(card.getAttribute("s"), "dg", "Card state should be dg");
   assert.equal(degradedPayloads.length, 1, "Degrade endpoint should be called");
 
-  // White-label brand="" + invisible mode + Chinese default brand
+  // White-label brand="" + invisible mode + keyboard trigger test
   const elWl = env2.makeEl("div", {
     "data-sitekey": "pk_wl",
     "data-brand": "",
@@ -373,18 +431,9 @@ async function runRuntimeTests(src) {
   let wlError = null;
   const wlDone = new Promise((resolve) => {
     env2.sandbox.wordyeahChallenge.render(elWl, {
-      onSuccess: (tok) => {
-        verifiedToken = tok;
-        resolve();
-      },
-      onError: (e) => {
-        wlError = e;
-        resolve();
-      },
-      onDegrade: (m) => {
-        wlError = m;
-        resolve();
-      }
+      onSuccess: (tok) => { verifiedToken = tok; resolve(); },
+      onError: (e) => { wlError = e; resolve(); },
+      onDegrade: (m) => { wlError = m; resolve(); }
     });
     setTimeout(resolve, 1500);
   });
@@ -396,11 +445,175 @@ async function runRuntimeTests(src) {
   assert.equal(elWl.firstChild.lastChild.value, verifiedToken, "Hidden input must store solved token");
   assert.equal(elWl.firstChild.getAttribute("s"), "ok");
 
-  console.log("[runtime] ALTCHA solve, Cap.js solve, CSP worker fallback, timeout degrade, nonce, WCAG, white-label, invisible mode: ALL PASSED");
+  // 3. Dual-node automatic failover: primary 500 -> official fallback 200 (wenpai.net -> wuyan.org)
+  const envFo = createMockDom({ lang: "zh-CN", workerBehavior: "throw_csp" });
+  const foUrls = [];
+  envFo.sandbox.fetch = async (url) => {
+    foUrls.push(url);
+    if (url === "https://captcha.wenpai.net/v1/public/challenge/issue") {
+      return { ok: false, status: 500, json: async () => ({ error: "boom" }) };
+    }
+    if (url === "https://captcha.wuyan.org/v1/public/challenge/issue") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          provider: "altcha",
+          algorithm: "SHA-256",
+          salt,
+          challenge: challengeHex,
+          maxnumber: 1000,
+          signature: "sig-fo-1"
+        })
+      };
+    }
+    throw new Error("unexpected failover url: " + url);
+  };
+  vm.runInNewContext(src, envFo.sandbox);
+  const elFo = envFo.makeEl("div", {
+    "data-sitekey": "pk_fo",
+    "data-endpoint": "https://captcha.wenpai.net/v1/public/challenge/issue",
+    "data-mode": "checkbox"
+  });
+  let foToken = null;
+  envFo.sandbox.wordyeahChallenge.render(elFo, { onSuccess: (t) => { foToken = t; } });
+  // Trigger via Enter keydown to also verify WCAG keyboard support
+  let prevented = false;
+  for (const fn of elFo.firstChild.firstChild.listeners.get("keydown") || []) {
+    fn({ key: "Enter", preventDefault: () => { prevented = true; } });
+  }
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(prevented, true, "Enter keydown must call preventDefault");
+  assert.deepEqual(foUrls, [
+    "https://captcha.wenpai.net/v1/public/challenge/issue",
+    "https://captcha.wuyan.org/v1/public/challenge/issue"
+  ], "Must automatically fail over from captcha.wenpai.net to captcha.wuyan.org");
+  assert.ok(foToken, "Fallback node should produce verified token");
+  assert.equal(elFo.firstChild.getAttribute("s"), "ok");
+
+  // 3b. Reverse official failover on timeout (wuyan.org timeout -> wenpai.net 200)
+  const foUrls2 = [];
+  envFo.sandbox.fetch = async (url) => {
+    foUrls2.push(url);
+    if (url === "https://captcha.wuyan.org/v1/public/challenge/issue") {
+      return new Promise(() => {}); // hangs until AbortController timeout
+    }
+    if (url === "https://captcha.wenpai.net/v1/public/challenge/issue") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          provider: "altcha",
+          algorithm: "SHA-256",
+          salt,
+          challenge: challengeHex,
+          maxnumber: 1000,
+          signature: "sig-fo-2"
+        })
+      };
+    }
+    throw new Error("unexpected reverse failover url: " + url);
+  };
+  const elFo2 = envFo.makeEl("div", {
+    "data-sitekey": "pk_fo2",
+    "data-endpoint": "https://captcha.wuyan.org/v1/public/challenge/issue",
+    "data-timeout-ms": "35",
+    "data-mode": "checkbox"
+  });
+  let foToken2 = null;
+  envFo.sandbox.wordyeahChallenge.render(elFo2, { onSuccess: (t) => { foToken2 = t; } });
+  for (const fn of elFo2.firstChild.firstChild.listeners.get("click") || []) {
+    await fn();
+  }
+  assert.deepEqual(foUrls2, [
+    "https://captcha.wuyan.org/v1/public/challenge/issue",
+    "https://captcha.wenpai.net/v1/public/challenge/issue"
+  ], "Must automatically fail over from captcha.wuyan.org to captcha.wenpai.net on timeout");
+  assert.ok(foToken2, "Reverse fallback node should produce verified token");
+
+  // 4. Both-fail graceful wordyeah:degraded (fail-open) vs data-fail-closed="true"
+  const envBoth = createMockDom({ lang: "en-US", workerBehavior: "throw_csp" });
+  const bothCalls = [];
+  envBoth.sandbox.fetch = async (url) => {
+    bothCalls.push(url);
+    return { ok: false, status: 503, json: async () => ({ error: "unavailable" }) };
+  };
+  vm.runInNewContext(src, envBoth.sandbox);
+
+  const elOpen = envBoth.makeEl("div", {
+    "data-sitekey": "pk_both_open",
+    "data-endpoint": "https://captcha.wenpai.net/v1/public/challenge/issue",
+    "data-mode": "checkbox"
+  });
+  let openDegraded = null;
+  elOpen.addEventListener("wordyeah:degraded", (ev) => { openDegraded = ev.detail; });
+  envBoth.sandbox.wordyeahChallenge.render(elOpen);
+  for (const fn of elOpen.firstChild.firstChild.listeners.get("click") || []) {
+    await fn();
+  }
+  assert.equal(openDegraded && openDegraded.sitekey, "pk_both_open", "Both-fail must emit wordyeah:degraded");
+  assert.equal(openDegraded && openDegraded.reason, "http_503");
+  assert.equal(elOpen.firstChild.getAttribute("s"), "dg");
+
+  // Custom same-origin endpoint must NOT hit external official nodes when data-fallback-endpoint is unset
+  bothCalls.length = 0;
+  const elLocal = envBoth.makeEl("div", {
+    "data-sitekey": "pk_local",
+    "data-endpoint": "/_challenge/issue",
+    "data-mode": "checkbox"
+  });
+  let localDegraded = null;
+  elLocal.addEventListener("wordyeah:degraded", (ev) => { localDegraded = ev.detail; });
+  envBoth.sandbox.wordyeahChallenge.render(elLocal);
+  for (const fn of elLocal.firstChild.firstChild.listeners.get("click") || []) {
+    await fn();
+  }
+  assert.ok(bothCalls.every((u) => !u.includes("https://")), `Same-origin endpoint must not call external nodes: ${JSON.stringify(bothCalls)}`);
+  assert.equal(localDegraded && localDegraded.sitekey, "pk_local");
+
+  // data-fail-closed="true" must NOT fail-open degrade
+  const elClosed = envBoth.makeEl("div", {
+    "data-sitekey": "pk_closed",
+    "data-endpoint": "/_challenge/issue",
+    "data-fail-closed": "true",
+    "data-mode": "checkbox"
+  });
+  let closedDegraded = false;
+  let closedError = null;
+  elClosed.addEventListener("wordyeah:degraded", () => { closedDegraded = true; });
+  elClosed.addEventListener("wordyeah:error", (ev) => { closedError = ev.detail; });
+  envBoth.sandbox.wordyeahChallenge.render(elClosed);
+  for (const fn of elClosed.firstChild.firstChild.listeners.get("click") || []) {
+    await fn();
+  }
+  assert.equal(closedDegraded, false, "fail-closed must not emit wordyeah:degraded");
+  assert.ok(closedError, "fail-closed must emit wordyeah:error");
+  assert.equal(elClosed.firstChild.getAttribute("s"), "err");
+
+  // 5. Insecure context (non-HTTPS / missing crypto.subtle) graceful handling
+  const envHttp = createMockDom({ lang: "en-US", isSecureContext: false, hasCrypto: false });
+  vm.runInNewContext(src, envHttp.sandbox);
+  const elHttp = envHttp.makeEl("div", {
+    "data-sitekey": "pk_http",
+    "data-lang": "en",
+    "data-mode": "checkbox"
+  });
+  let httpDegraded = null;
+  elHttp.addEventListener("wordyeah:degraded", (ev) => { httpDegraded = ev.detail; });
+  envHttp.sandbox.wordyeahChallenge.render(elHttp);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(httpDegraded && httpDegraded.reason, "insecure_context", "Insecure context must emit wordyeah:degraded with reason=insecure_context");
+  assert.equal(httpDegraded && httpDegraded.sitekey, "pk_http");
+  assert.equal(elHttp.firstChild.getAttribute("s"), "dg");
+  assert.ok(elHttp.firstChild.firstChild.lastChild.textContent.includes("HTTPS"), "Insecure context must show friendly HTTPS message");
+
+  console.log(`[runtime] ${label}: ALL PASSED`);
 }
 
-const mainCheck = checkFileGates(widgetPath, "web/wordyeah-challenge.js");
+const mainCheck = checkFileGates(widgetPath, "web/wordyeah-challenge.js", false);
+await runRuntimeTests(mainCheck.src, "web/wordyeah-challenge.js");
+
 if (fs.existsSync(minPath)) {
-  checkFileGates(minPath, "web/wordyeah-challenge.min.js");
+  const minCheck = checkFileGates(minPath, "web/wordyeah-challenge.min.js", true);
+  await runRuntimeTests(minCheck.src, "web/wordyeah-challenge.min.js");
 }
-await runRuntimeTests(mainCheck.src);
