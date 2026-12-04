@@ -3,6 +3,9 @@ package crypto
 import (
 	"encoding/base64"
 	"encoding/json"
+	"math"
+	mathrand "math/rand"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -55,6 +58,40 @@ func solveCapForTest(t *testing.T, ch map[string]any) string {
 	return ""
 }
 
+func solvePowV2ForTest(t *testing.T, ch map[string]any) (string, []int) {
+	t.Helper()
+	salt := ch["salt"].(string)
+	count := ch["count"].(int)
+	subMax := ch["submax"].(int)
+	challenges := ch["challenges"].([]string)
+	solutions := make([]int, count)
+	for i := 0; i < count; i++ {
+		solved := false
+		for n := 0; n <= subMax; n++ {
+			if sha256Hex(salt+":"+strconv.Itoa(i)+":"+strconv.Itoa(n)) == challenges[i] {
+				solutions[i] = n
+				solved = true
+				break
+			}
+		}
+		if !solved {
+			t.Fatalf("failed to solve pow-v2 sub-puzzle %d within %d", i, subMax)
+		}
+	}
+	payload := map[string]any{
+		"algorithm":  ch["algorithm"],
+		"version":    ch["version"],
+		"salt":       salt,
+		"count":      count,
+		"submax":     subMax,
+		"challenges": challenges,
+		"solutions":  solutions,
+		"signature":  ch["signature"],
+	}
+	b, _ := json.Marshal(payload)
+	return base64.StdEncoding.EncodeToString(b), solutions
+}
+
 func TestAltchaIssueVerifyAndExpiry(t *testing.T) {
 	kr, err := NewKeyRing("primary-secret-key", nil)
 	if err != nil {
@@ -76,22 +113,93 @@ func TestAltchaIssueVerifyAndExpiry(t *testing.T) {
 
 	tok := solveAltchaForTest(t, issued.Challenge)
 
-	// Valid verification
 	res := svc.VerifyPayload(tok, ProviderAltcha, "sk_demo", now.Add(10*time.Second))
 	if !res.Valid || res.Reason != "verified" {
 		t.Fatalf("expected valid altcha verify, got %+v", res)
 	}
 
-	// Wrong sitekey rejected
 	wrongSK := svc.VerifyPayload(tok, ProviderAltcha, "sk_other", now.Add(10*time.Second))
 	if wrongSK.Valid {
 		t.Fatalf("expected sitekey mismatch to fail")
 	}
 
-	// Expired challenge rejected
 	expired := svc.VerifyPayload(tok, ProviderAltcha, "sk_demo", now.Add(61*time.Second))
 	if expired.Valid || expired.Reason != "challenge_expired" {
 		t.Fatalf("expected challenge_expired, got %+v", expired)
+	}
+}
+
+func TestAltchaStringNumberBoundsAndMalformedInput(t *testing.T) {
+	kr, _ := NewKeyRing("primary-secret-key", nil)
+	svc := NewService(kr)
+	now := time.Unix(1800000000, 0).UTC()
+
+	issued, err := svc.Issue(IssueParams{
+		Provider:   ProviderAltcha,
+		Sitekey:    "sk_bounds",
+		MaxNumber:  500,
+		TTLSeconds: 60,
+		Now:        now,
+	})
+	if err != nil {
+		t.Fatalf("Issue: %v", err)
+	}
+	salt := issued.Challenge["salt"].(string)
+	target := issued.Challenge["challenge"].(string)
+	sig := issued.Challenge["signature"].(string)
+
+	var solved int
+	for n := 0; n <= 500; n++ {
+		if sha256Hex(salt+strconv.Itoa(n)) == target {
+			solved = n
+			break
+		}
+	}
+
+	// String-encoded number must remain backward compatible.
+	strPayload, _ := json.Marshal(map[string]any{
+		"algorithm": "SHA-256",
+		"challenge": target,
+		"number":    strconv.Itoa(solved),
+		"salt":      salt,
+		"signature": sig,
+		"took":      "42",
+	})
+	res := svc.VerifyPayload(base64.RawURLEncoding.EncodeToString(strPayload), ProviderAltcha, "sk_bounds", now.Add(5*time.Second))
+	if !res.Valid || res.SolveMs != 42 {
+		t.Fatalf("expected string number verify to pass with solve_ms=42, got %+v", res)
+	}
+
+	// Negative number rejected.
+	negPayload, _ := json.Marshal(map[string]any{
+		"algorithm": "SHA-256",
+		"challenge": target,
+		"number":    -1,
+		"salt":      salt,
+		"signature": sig,
+	})
+	if r := svc.VerifyPayload(string(negPayload), ProviderAltcha, "sk_bounds", now.Add(5*time.Second)); r.Valid || r.Reason != "invalid_number" {
+		t.Fatalf("expected negative number to fail with invalid_number, got %+v", r)
+	}
+
+	// Out-of-range number > maxnumber rejected.
+	oobPayload, _ := json.Marshal(map[string]any{
+		"algorithm": "SHA-256",
+		"challenge": target,
+		"number":    501,
+		"maxnumber": 500,
+		"salt":      salt,
+		"signature": sig,
+	})
+	if r := svc.VerifyPayload(string(oobPayload), ProviderAltcha, "sk_bounds", now.Add(5*time.Second)); r.Valid || r.Reason != "invalid_number" {
+		t.Fatalf("expected out-of-range number to fail with invalid_number, got %+v", r)
+	}
+
+	// Malformed base64 and invalid JSON rejected cleanly.
+	for _, bad := range []string{"", "!!!not-base64!!!", "{invalid json}", `{"a":1,}`, `[]`, `null`} {
+		if r := svc.VerifyPayload(bad, ProviderAltcha, "sk_bounds", now); r.Valid || r.Reason != "malformed_payload" {
+			t.Fatalf("expected malformed_payload for %q, got %+v", bad, r)
+		}
 	}
 }
 
@@ -116,7 +224,6 @@ func TestCapIssueVerifyAndKeyRotation(t *testing.T) {
 
 	tok := solveCapForTest(t, issued.Challenge)
 
-	// Rotate to key-v2 while keeping key-v1 in previous secrets.
 	rotatedRing, err := NewKeyRing("key-v2", []string{"key-v1"})
 	if err != nil {
 		t.Fatalf("rotated keyring: %v", err)
@@ -128,10 +235,183 @@ func TestCapIssueVerifyAndKeyRotation(t *testing.T) {
 		t.Fatalf("expected rotated keyring to accept previous key token, got %+v", res)
 	}
 
-	// Unrelated key must reject.
 	otherRing, _ := NewKeyRing("key-v3", nil)
 	otherRes := NewService(otherRing).VerifyPayload(tok, ProviderCap, "sk_cap", now.Add(30*time.Second))
 	if otherRes.Valid || otherRes.Reason != "invalid_signature" {
 		t.Fatalf("expected invalid_signature, got %+v", otherRes)
+	}
+}
+
+func TestPowV2IssueVerifySecurityAndRotation(t *testing.T) {
+	oldRing, err := NewKeyRing("pow2-key-v1", nil)
+	if err != nil {
+		t.Fatalf("NewKeyRing: %v", err)
+	}
+	svc := NewService(oldRing)
+	now := time.Unix(1800000000, 0).UTC()
+
+	issued, err := svc.Issue(IssueParams{
+		Provider:   ProviderPowV2,
+		Sitekey:    "sk_pow2",
+		MaxNumber:  2000,
+		TTLSeconds: 90,
+		Now:        now,
+	})
+	if err != nil {
+		t.Fatalf("Issue pow-v2: %v", err)
+	}
+	if issued.Provider != ProviderPowV2 {
+		t.Fatalf("expected provider %s, got %s", ProviderPowV2, issued.Provider)
+	}
+	if issued.Challenge["count"].(int) != 4 || issued.Challenge["submax"].(int) != 500 {
+		t.Fatalf("unexpected split params: count=%v submax=%v", issued.Challenge["count"], issued.Challenge["submax"])
+	}
+
+	tok, solutions := solvePowV2ForTest(t, issued.Challenge)
+
+	// Auto-detect provider through VerifyPayload with empty requestedProvider.
+	res := svc.VerifyPayload(tok, "", "sk_pow2", now.Add(15*time.Second))
+	if !res.Valid || res.Reason != "verified" || res.Provider != ProviderPowV2 || res.Sitekey != "sk_pow2" {
+		t.Fatalf("expected valid pow-v2 verify, got %+v", res)
+	}
+	if res.ChallengeID != issued.Challenge["signature"].(string) {
+		t.Fatalf("expected ChallengeID == signature, got %s", res.ChallengeID)
+	}
+
+	// Tampered solution rejected.
+	badSols := append([]int(nil), solutions...)
+	badSols[1] = (badSols[1] + 1) % 500
+	tamperedBytes, _ := json.Marshal(map[string]any{
+		"algorithm":  "SHA-256",
+		"version":    2,
+		"salt":       issued.Challenge["salt"],
+		"count":      4,
+		"submax":     500,
+		"challenges": issued.Challenge["challenges"],
+		"solutions":  badSols,
+		"signature":  issued.Challenge["signature"],
+	})
+	if r := svc.VerifyPowV2(base64.StdEncoding.EncodeToString(tamperedBytes), "sk_pow2", now.Add(15*time.Second)); r.Valid || r.Reason != "invalid_solution" {
+		t.Fatalf("expected invalid_solution for tampered sub-puzzle, got %+v", r)
+	}
+
+	// Wrong solution count rejected.
+	shortBytes, _ := json.Marshal(map[string]any{
+		"algorithm":  "SHA-256",
+		"version":    2,
+		"salt":       issued.Challenge["salt"],
+		"challenges": issued.Challenge["challenges"],
+		"solutions":  solutions[:3],
+		"signature":  issued.Challenge["signature"],
+	})
+	if r := svc.VerifyPowV2(string(shortBytes), "sk_pow2", now.Add(15*time.Second)); r.Valid || r.Reason != "invalid_parameters" {
+		t.Fatalf("expected invalid_parameters for wrong solution count, got %+v", r)
+	}
+
+	// Cross-site binding rejected.
+	if r := svc.VerifyPowV2(tok, "sk_other_site", now.Add(15*time.Second)); r.Valid || r.Reason != "invalid_parameters" {
+		t.Fatalf("expected sitekey mismatch rejection, got %+v", r)
+	}
+
+	// Expired challenge rejected.
+	if r := svc.VerifyPowV2(tok, "sk_pow2", now.Add(91*time.Second)); r.Valid || r.Reason != "challenge_expired" {
+		t.Fatalf("expected challenge_expired, got %+v", r)
+	}
+
+	// Key rotation supported.
+	rotatedRing, _ := NewKeyRing("pow2-key-v2", []string{"pow2-key-v1"})
+	if r := NewService(rotatedRing).VerifyPowV2(tok, "sk_pow2", now.Add(20*time.Second)); !r.Valid {
+		t.Fatalf("expected rotated keyring to accept previous key pow-v2 token, got %+v", r)
+	}
+
+	// High work threshold switches to K=8 sub-puzzles.
+	highIssued, err := svc.IssuePowV2("sk_high", 160000, 60, now)
+	if err != nil {
+		t.Fatalf("IssuePowV2 high: %v", err)
+	}
+	if highIssued.Challenge["count"].(int) != 8 || highIssued.Challenge["submax"].(int) != 20000 {
+		t.Fatalf("expected K=8 submax=20000 for 160000 work, got count=%v submax=%v", highIssued.Challenge["count"], highIssued.Challenge["submax"])
+	}
+}
+
+func computeStats(samples []float64) (mean, cv, p99Ratio float64) {
+	sorted := append([]float64(nil), samples...)
+	sort.Float64s(sorted)
+	var sum float64
+	for _, x := range sorted {
+		sum += x
+	}
+	mean = sum / float64(len(sorted))
+	var sq float64
+	for _, x := range sorted {
+		d := x - mean
+		sq += d * d
+	}
+	std := math.Sqrt(sq / float64(len(sorted)))
+	cv = std / mean
+	p99Idx := int(math.Ceil(0.99*float64(len(sorted)))) - 1
+	if p99Idx >= len(sorted) {
+		p99Idx = len(sorted) - 1
+	}
+	p99Ratio = sorted[p99Idx] / mean
+	return mean, cv, p99Ratio
+}
+
+// TestPowV2VarianceReduction proves over 200 deterministic trials that splitting
+// work into K=8 independent sub-puzzles yields much lower CV and tighter P99/mean
+// tail ratio than K=1 single-puzzle PoW.
+func TestPowV2VarianceReduction(t *testing.T) {
+	const (
+		trials    = 200
+		totalWork = 160000
+	)
+	kHigh, subMax := splitPowV2Params(totalWork)
+	if kHigh != 8 || subMax != 20000 {
+		t.Fatalf("expected K=8 submax=20000, got K=%d submax=%d", kHigh, subMax)
+	}
+
+	rng := mathrand.New(mathrand.NewSource(20261204))
+
+	// 1. Bounded uniform search work (ALTCHA K=1 vs PoW v2 K=8).
+	singleUniform := make([]float64, trials)
+	multiUniform := make([]float64, trials)
+	for i := 0; i < trials; i++ {
+		singleUniform[i] = float64(rng.Intn(totalWork + 1))
+		var work float64
+		for j := 0; j < kHigh; j++ {
+			work += float64(rng.Intn(subMax + 1))
+		}
+		multiUniform[i] = work
+	}
+	_, cvU1, p99U1 := computeStats(singleUniform)
+	_, cvU8, p99U8 := computeStats(multiUniform)
+	t.Logf("Uniform model (200 trials): K=1 CV=%.3f P99/mean=%.2fx | K=8 CV=%.3f P99/mean=%.2fx", cvU1, p99U1, cvU8, p99U8)
+	if cvU8 >= cvU1*0.5 {
+		t.Fatalf("expected K=8 uniform CV to be < 50%% of K=1 CV: K=8=%.3f K=1=%.3f", cvU8, cvU1)
+	}
+	if p99U8 >= p99U1*0.85 {
+		t.Fatalf("expected K=8 uniform P99/mean to be tighter than K=1: K=8=%.2f K=1=%.2f", p99U8, p99U1)
+	}
+
+	// 2. Unbounded geometric/exponential hash search (Exponential K=1 vs Erlang-8).
+	singleExp := make([]float64, trials)
+	multiErlang := make([]float64, trials)
+	subMean := float64(totalWork) / float64(kHigh)
+	for i := 0; i < trials; i++ {
+		singleExp[i] = rng.ExpFloat64() * float64(totalWork)
+		var work float64
+		for j := 0; j < kHigh; j++ {
+			work += rng.ExpFloat64() * subMean
+		}
+		multiErlang[i] = work
+	}
+	_, cvE1, p99E1 := computeStats(singleExp)
+	_, cvE8, p99E8 := computeStats(multiErlang)
+	t.Logf("Erlang-k model (200 trials): K=1 CV=%.3f P99/mean=%.2fx | K=8 CV=%.3f P99/mean=%.2fx", cvE1, p99E1, cvE8, p99E8)
+	if cvE8 >= cvE1*0.5 {
+		t.Fatalf("expected Erlang-8 CV to be < 50%% of Exponential K=1 CV: K=8=%.3f K=1=%.3f", cvE8, cvE1)
+	}
+	if p99E8 >= p99E1*0.55 {
+		t.Fatalf("expected Erlang-8 P99/mean to be much tighter than K=1: K=8=%.2f K=1=%.2f", p99E8, p99E1)
 	}
 }

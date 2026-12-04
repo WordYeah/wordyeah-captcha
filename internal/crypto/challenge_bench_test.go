@@ -162,3 +162,83 @@ func BenchmarkVerifyCap(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkIssuePowV2(b *testing.B) {
+	kr, err := NewKeyRing("bench-primary-secret-key", nil)
+	if err != nil {
+		b.Fatalf("NewKeyRing: %v", err)
+	}
+	svc := NewService(kr)
+	now := time.Unix(1800000000, 0).UTC()
+	params := IssueParams{
+		Provider:   ProviderPowV2,
+		Sitekey:    "sk_bench_pow2",
+		MaxNumber:  50000,
+		TTLSeconds: 300,
+		Now:        now,
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := svc.Issue(params); err != nil {
+			b.Fatalf("Issue pow-v2: %v", err)
+		}
+	}
+}
+
+func BenchmarkVerifyPowV2(b *testing.B) {
+	kr, err := NewKeyRing("bench-primary-secret-key", nil)
+	if err != nil {
+		b.Fatalf("NewKeyRing: %v", err)
+	}
+	svc := NewService(kr)
+	now := time.Unix(1800000000, 0).UTC()
+
+	issued, err := svc.Issue(IssueParams{
+		Provider:   ProviderPowV2,
+		Sitekey:    "sk_bench_pow2",
+		MaxNumber:  2000,
+		TTLSeconds: 300,
+		Now:        now,
+	})
+	if err != nil {
+		b.Fatalf("Issue pow-v2: %v", err)
+	}
+
+	ch := issued.Challenge
+	salt := ch["salt"].(string)
+	count := ch["count"].(int)
+	subMax := ch["submax"].(int)
+	challenges := ch["challenges"].([]string)
+	solutions := make([]int, count)
+	for i := 0; i < count; i++ {
+		for n := 0; n <= subMax; n++ {
+			if sha256Hex(salt+":"+strconv.Itoa(i)+":"+strconv.Itoa(n)) == challenges[i] {
+				solutions[i] = n
+				break
+			}
+		}
+	}
+	raw, _ := json.Marshal(map[string]any{
+		"algorithm":  ch["algorithm"],
+		"version":    ch["version"],
+		"salt":       salt,
+		"count":      count,
+		"submax":     subMax,
+		"challenges": challenges,
+		"solutions":  solutions,
+		"signature":  ch["signature"],
+	})
+	tok := base64.StdEncoding.EncodeToString(raw)
+
+	verifyAt := now.Add(10 * time.Second)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		res := svc.VerifyPayload(tok, ProviderPowV2, "sk_bench_pow2", verifyAt)
+		if !res.Valid {
+			b.Fatalf("expected valid pow-v2 verify, got %+v", res)
+		}
+	}
+}
