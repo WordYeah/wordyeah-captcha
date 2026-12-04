@@ -11,10 +11,10 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const widgetPath = path.resolve(__dirname, "wordyeah-challenge.js");
 const minPath = path.resolve(__dirname, "wordyeah-challenge.min.js");
 
-const MAX_MIN_RAW_BYTES = 8704; // 8.5 KB
-const MAX_MIN_GZIP_BYTES = 4300; // 4.2 KB
-const MAX_SRC_RAW_BYTES = 16384; // 16 KB readable source
-const MAX_SRC_GZIP_BYTES = 6144; // 6 KB readable source
+const MAX_MIN_RAW_BYTES = 10752; // 10.5 KB
+const MAX_MIN_GZIP_BYTES = 4915; // 4.8 KB
+const MAX_SRC_RAW_BYTES = 20480; // 20 KB readable source
+const MAX_SRC_GZIP_BYTES = 6656; // 6.5 KB readable source
 
 function checkFileGates(filePath, label, isMin) {
   const buf = fs.readFileSync(filePath);
@@ -68,7 +68,7 @@ function sha256Hex(str) {
   return crypto.createHash("sha256").update(str, "utf8").digest("hex");
 }
 
-function createMockDom({ lang = "zh-CN", workerBehavior = "throw_csp", isSecureContext = true, hasCrypto = true } = {}) {
+function createMockDom({ lang = "zh-CN", workerBehavior = "throw_csp", isSecureContext = true, hasCrypto = true, hardwareConcurrency = 4 } = {}) {
   const headChildren = [];
   const stylesById = new Map();
 
@@ -195,22 +195,25 @@ function createMockDom({ lang = "zh-CN", workerBehavior = "throw_csp", isSecureC
         return;
       }
       if (workerBehavior === "execute") {
-        const blob = blobRegistry.get(this._blobUrl);
-        const code = blob ? blob.parts.join("") : "";
-        const workerCtx = {
-          crypto: globalThis.crypto,
-          TextEncoder,
-          Uint8Array,
-          Promise,
-          Date,
-          JSON,
-          btoa: (s) => Buffer.from(s, "utf8").toString("base64"),
-          postMessage: (msg) => {
-            if (this.onmessage) this.onmessage({ data: msg });
-          }
-        };
-        vm.runInNewContext(code, workerCtx);
-        Promise.resolve().then(() => workerCtx.onmessage({ data }));
+        if (!this._workerCtx) {
+          const blob = blobRegistry.get(this._blobUrl);
+          const code = blob ? blob.parts.join("") : "";
+          this._workerCtx = {
+            crypto: globalThis.crypto,
+            TextEncoder,
+            Uint8Array,
+            Promise,
+            Date,
+            JSON,
+            btoa: (s) => Buffer.from(s, "utf8").toString("base64"),
+            postMessage: (msg) => {
+              if (this.onmessage) this.onmessage({ data: msg });
+            }
+          };
+          vm.runInNewContext(code, this._workerCtx);
+        }
+        const ctx = this._workerCtx;
+        Promise.resolve().then(() => ctx.onmessage({ data }));
       }
     }
     terminate() {
@@ -232,7 +235,7 @@ function createMockDom({ lang = "zh-CN", workerBehavior = "throw_csp", isSecureC
     btoa: (s) => Buffer.from(s, "utf8").toString("base64"),
     atob: (s) => Buffer.from(s, "base64").toString("utf8"),
     crypto: hasCrypto ? globalThis.crypto : undefined,
-    navigator: { language: lang },
+    navigator: { language: lang, hardwareConcurrency },
     CustomEvent: MockCustomEvent,
     Blob: class MockBlob {
       constructor(parts, opts) {
@@ -606,6 +609,97 @@ async function runRuntimeTests(src, label) {
   assert.equal(httpDegraded && httpDegraded.sitekey, "pk_http");
   assert.equal(elHttp.firstChild.getAttribute("s"), "dg");
   assert.ok(elHttp.firstChild.firstChild.lastChild.textContent.includes("HTTPS"), "Insecure context must show friendly HTTPS message");
+
+  // 6. wordyeah-pow-v2 multi-worker parallel solver + CSP fallback + E2E hidden token payload verification
+  const v2Salt = "v2-salt-hex?expires=1893456000&sitekey=pk_pow_v2";
+  const v2Answers = [13, 42, 7, 119, 88, 251];
+  const v2Challenges = v2Answers.map((n, i) => sha256Hex(`${v2Salt}:${i}:${n}`));
+  const v2Payload = {
+    algorithm: "SHA-256",
+    version: 2,
+    salt: v2Salt,
+    count: v2Answers.length,
+    submax: 500,
+    challenges: v2Challenges,
+    signature: "sig-pow-v2-1"
+  };
+
+  // 6a. Parallel multi-worker pool execution (hardwareConcurrency=4, count=6 => 4 workers spawned, terminated, 1 Blob URL revoked)
+  const envV2Pool = createMockDom({ lang: "en-US", workerBehavior: "execute", hardwareConcurrency: 4 });
+  vm.runInNewContext(src, envV2Pool.sandbox);
+  const v2TokenPool = await envV2Pool.sandbox.wordyeahChallenge.solve(
+    { provider: "wordyeah-pow-v2", ...v2Payload },
+    { timeoutMs: 3000 }
+  );
+  const v2DecodedPool = JSON.parse(Buffer.from(v2TokenPool, "base64").toString("utf8"));
+  assert.equal(v2DecodedPool.algorithm, "SHA-256");
+  assert.equal(v2DecodedPool.version, 2);
+  assert.equal(v2DecodedPool.salt, v2Salt);
+  assert.equal(v2DecodedPool.count, v2Answers.length);
+  assert.equal(v2DecodedPool.submax, 500);
+  assert.equal(v2DecodedPool.signature, "sig-pow-v2-1");
+  assert.deepEqual(v2DecodedPool.challenges, v2Challenges);
+  assert.deepEqual(v2DecodedPool.solutions, v2Answers, "Multi-worker pool must solve all PoW v2 sub-puzzles accurately");
+  for (let i = 0; i < v2Answers.length; i++) {
+    assert.equal(sha256Hex(`${v2Salt}:${i}:${v2DecodedPool.solutions[i]}`), v2Challenges[i]);
+  }
+  const v2PoolStats = envV2Pool.getWorkerStats();
+  assert.equal(v2PoolStats.workerCreated, 4, "PoW v2 pool must spawn min(hardwareConcurrency, 4, count)=4 workers");
+  assert.equal(v2PoolStats.workerTerminated, 4, "PoW v2 pool must terminate all 4 workers on completion");
+  assert.equal(v2PoolStats.workerRevoked, 1, "PoW v2 pool must revoke shared Blob URL on completion");
+
+  // 6b. CSP SecurityError fallback to chunked async main-thread Web Crypto solving
+  const envV2Csp = createMockDom({ lang: "zh-CN", workerBehavior: "throw_csp", hardwareConcurrency: 4 });
+  vm.runInNewContext(src, envV2Csp.sandbox);
+  const v2TokenCsp = await envV2Csp.sandbox.wordyeahChallenge.solve(v2Payload, { timeoutMs: 3000 });
+  const v2DecodedCsp = JSON.parse(Buffer.from(v2TokenCsp, "base64").toString("utf8"));
+  assert.deepEqual(v2DecodedCsp.solutions, v2Answers, "PoW v2 CSP fallback must solve all sub-puzzles on main thread");
+  assert.ok(envV2Csp.getWorkerStats().workerRevoked >= 1, "PoW v2 CSP fallback must revoke Blob URL");
+
+  // 6c. End-to-end render() with wordyeah-pow-v2 server response and cf-turnstile-response hidden field
+  const envV2E2E = createMockDom({ lang: "en-US", workerBehavior: "execute", hardwareConcurrency: 3 });
+  envV2E2E.sandbox.fetch = async (url) => {
+    if (url.endsWith("/issue")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          challenge_id: "ch-v2-e2e",
+          provider: "wordyeah-pow-v2",
+          challenge: v2Payload
+        })
+      };
+    }
+    throw new Error("unexpected v2 url: " + url);
+  };
+  vm.runInNewContext(src, envV2E2E.sandbox);
+  const elV2 = envV2E2E.makeEl("div", {
+    "data-sitekey": "pk_pow_v2",
+    "data-input-name": "cf-turnstile-response",
+    "data-mode": "checkbox"
+  });
+  let v2SuccessTok = null;
+  let v2SuccessMeta = null;
+  envV2E2E.sandbox.wordyeahChallenge.render(elV2, {
+    onSuccess: (tok, meta) => {
+      v2SuccessTok = tok;
+      v2SuccessMeta = meta;
+    }
+  });
+  for (const fn of elV2.firstChild.firstChild.listeners.get("click") || []) {
+    await fn();
+  }
+  assert.ok(v2SuccessTok, "PoW v2 render flow must produce solved token");
+  assert.equal(v2SuccessMeta && v2SuccessMeta.provider, "wordyeah-pow-v2");
+  assert.equal(elV2.firstChild.lastChild.name, "cf-turnstile-response");
+  assert.equal(elV2.firstChild.lastChild.value, v2SuccessTok);
+  assert.equal(elV2.firstChild.getAttribute("s"), "ok");
+  const v2E2EDecoded = JSON.parse(Buffer.from(v2SuccessTok, "base64").toString("utf8"));
+  assert.deepEqual(v2E2EDecoded.solutions, v2Answers);
+  const v2E2EStats = envV2E2E.getWorkerStats();
+  assert.equal(v2E2EStats.workerCreated, 3, "hardwareConcurrency=3 should spawn 3 workers");
+  assert.equal(v2E2EStats.workerTerminated, 3, "All 3 workers must be terminated");
+  assert.equal(v2E2EStats.workerRevoked, 1, "Shared Blob URL must be revoked");
 
   console.log(`[runtime] ${label}: ALL PASSED`);
 }

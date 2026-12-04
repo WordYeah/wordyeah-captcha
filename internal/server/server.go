@@ -2,6 +2,9 @@ package server
 
 import (
 	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
 	"net"
 	"net/http"
@@ -9,6 +12,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -22,6 +26,17 @@ import (
 )
 
 const maxBodyBytes = 32 * 1024
+
+type widgetAsset struct {
+	raw  []byte
+	gz   []byte
+	etag string
+}
+
+type issuedSitekeyEntry struct {
+	sitekey   string
+	expiresAt int64
+}
 
 // UsageRecorder captures privacy-preserving per-sitekey minute integer counters.
 type UsageRecorder interface {
@@ -40,15 +55,18 @@ type usageHolder struct {
 
 // Server handles all WordYeah Captcha HTTP API routes.
 type Server struct {
-	cfg       *config.Config
-	runtime   atomic.Pointer[controlplane.RuntimeState]
-	usage     atomic.Pointer[usageHolder]
-	challenge *wycrypto.Service
-	store     store.ReplayStore
-	limiter   *adaptive.Limiter
-	metrics   *metrics.Registry
-	nowFunc   func() time.Time
-	mux       *http.ServeMux
+	cfg            *config.Config
+	runtime        atomic.Pointer[controlplane.RuntimeState]
+	usage          atomic.Pointer[usageHolder]
+	challenge      *wycrypto.Service
+	store          store.ReplayStore
+	limiter        *adaptive.Limiter
+	metrics        *metrics.Registry
+	nowFunc        func() time.Time
+	mux            *http.ServeMux
+	widget         widgetAsset
+	issuedMu       sync.Mutex
+	issuedSitekeys map[string]issuedSitekeyEntry
 }
 
 // New constructs a configured HTTP Server.
@@ -61,15 +79,17 @@ func New(cfg *config.Config, challengeSvc *wycrypto.Service, replayStore store.R
 	}
 
 	s := &Server{
-		cfg:       cfg,
-		challenge: challengeSvc,
-		store:     replayStore,
-		limiter:   limiter,
-		metrics:   reg,
-		nowFunc:   func() time.Time { return time.Now().UTC() },
-		mux:       http.NewServeMux(),
+		cfg:            cfg,
+		challenge:      challengeSvc,
+		store:          replayStore,
+		limiter:        limiter,
+		metrics:        reg,
+		nowFunc:        func() time.Time { return time.Now().UTC() },
+		mux:            http.NewServeMux(),
+		issuedSitekeys: make(map[string]issuedSitekeyEntry),
 	}
 	s.runtime.Store(controlplane.NewStaticState(cfg.Sitekeys))
+	s.widget = s.buildWidgetAsset()
 	s.registerRoutes()
 	return s
 }
@@ -129,9 +149,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/v1/public/challenge/issue", s.handleIssue)
 	s.mux.HandleFunc("/v1/challenge", s.handleIssue)
 
-	s.mux.HandleFunc("/v1/public/challenge/verify", s.instrumentVerify(s.handleVerify))
-	s.mux.HandleFunc("/v1/verify", s.instrumentVerify(s.handleVerify))
-	s.mux.HandleFunc("/v1/siteverify", s.instrumentVerify(s.handleVerify))
+	s.mux.HandleFunc("/v1/public/challenge/verify", s.instrumentVerify(s.guardCrossSiteVerify(s.handleVerify)))
+	s.mux.HandleFunc("/v1/verify", s.instrumentVerify(s.guardCrossSiteVerify(s.handleVerify)))
+	s.mux.HandleFunc("/v1/siteverify", s.instrumentVerify(s.guardCrossSiteVerify(s.handleVerify)))
 
 	s.mux.HandleFunc("/v1/public/challenge/degrade", s.handleDegrade)
 	s.mux.HandleFunc("/v1/degrade", s.handleDegrade)
@@ -188,13 +208,51 @@ func (s *Server) handleWidgetJS(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed")
 		return
 	}
-	content := s.loadWidgetAsset()
+	asset := s.widget
 	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 	w.Header().Set("Cache-Control", "public, max-age=3600")
+	w.Header().Set("ETag", asset.etag)
+	w.Header().Set("Vary", "Accept-Encoding")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+
+	if etagMatches(r.Header.Get("If-None-Match"), asset.etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+
+	if acceptsGzip(r.Header.Get("Accept-Encoding")) && len(asset.gz) > 0 {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Content-Length", strconv.Itoa(len(asset.gz)))
+		w.WriteHeader(http.StatusOK)
+		if r.Method == http.MethodGet {
+			_, _ = w.Write(asset.gz)
+		}
+		return
+	}
+
+	w.Header().Set("Content-Length", strconv.Itoa(len(asset.raw)))
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodGet {
-		_, _ = w.Write(content)
+		_, _ = w.Write(asset.raw)
 	}
+}
+
+func (s *Server) buildWidgetAsset() widgetAsset {
+	raw := s.loadWidgetAsset()
+	sum := sha256.Sum256(raw)
+	etag := `"` + hex.EncodeToString(sum[:16]) + `"`
+
+	var gzBuf bytes.Buffer
+	if zw, err := gzip.NewWriterLevel(&gzBuf, gzip.BestCompression); err == nil {
+		if _, err := zw.Write(raw); err == nil && zw.Close() == nil {
+			return widgetAsset{
+				raw:  raw,
+				gz:   gzBuf.Bytes(),
+				etag: etag,
+			}
+		}
+	}
+	return widgetAsset{raw: raw, etag: etag}
 }
 
 func (s *Server) loadWidgetAsset() []byte {
@@ -202,6 +260,9 @@ func (s *Server) loadWidgetAsset() []byte {
 		if data, err := os.ReadFile(p); err == nil && len(data) > 0 {
 			return data
 		}
+	}
+	if data, err := os.ReadFile("web/wordyeah-challenge.min.js"); err == nil && len(data) > 0 {
+		return data
 	}
 	if data, err := os.ReadFile("web/wordyeah-challenge.js"); err == nil && len(data) > 0 {
 		return data
@@ -291,6 +352,7 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "unsupported_provider")
 		return
 	}
+	s.recordIssuedSitekey(issued.ChallengeID, sk.Sitekey, issued.ExpiresAt, now)
 
 	s.metrics.IncIssued()
 	s.metrics.IncIssueRiskTier(string(riskTier))

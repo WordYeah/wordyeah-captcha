@@ -2,12 +2,14 @@ package server
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -446,5 +448,280 @@ func TestMetricsPrometheusExpansion(t *testing.T) {
 	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	if !strings.Contains(rec.Body.String(), "wordyeah_store_degraded 1") {
 		t.Fatalf("expected wordyeah_store_degraded 1 after failover")
+	}
+}
+
+func TestCrossSiteTokenIsolationRejected(t *testing.T) {
+	cfg := &config.Config{
+		Bind:           "127.0.0.1:0",
+		HMACSecret:     "hmac-cross-site-isolation",
+		TrustedProxies: []string{"127.0.0.1", "::1"},
+		Sitekeys: []config.SitekeyConfig{
+			{
+				Sitekey:            "sitekey_A",
+				Secret:             "secret_A_long_value",
+				Provider:           wycrypto.ProviderAltcha,
+				AllowedOrigins:     []string{"https://site-a.example"},
+				MaxNumber:          1000,
+				Difficulty:         2,
+				TTLSeconds:         120,
+				RateLimitPerMinute: 60,
+			},
+			{
+				Sitekey:            "sitekey_B",
+				Secret:             "secret_B_long_value",
+				Provider:           wycrypto.ProviderAltcha,
+				AllowedOrigins:     []string{"https://site-b.example"},
+				MaxNumber:          1000,
+				Difficulty:         2,
+				TTLSeconds:         120,
+				RateLimitPerMinute: 60,
+			},
+			{
+				Sitekey:            "sitekey_C_cap",
+				Secret:             "secret_C_cap_value",
+				Provider:           wycrypto.ProviderCap,
+				AllowedOrigins:     []string{"https://site-c.example"},
+				MaxNumber:          1000,
+				Difficulty:         2,
+				TTLSeconds:         120,
+				RateLimitPerMinute: 60,
+			},
+		},
+	}
+	if err := cfg.Finalize(); err != nil {
+		t.Fatalf("cfg.Finalize: %v", err)
+	}
+	kr, err := wycrypto.NewKeyRing(cfg.HMACSecret, nil)
+	if err != nil {
+		t.Fatalf("NewKeyRing: %v", err)
+	}
+	ms := store.NewMemoryStore(time.Minute)
+	defer ms.Close()
+	srv := New(cfg, wycrypto.NewService(kr), ms, adaptive.NewLimiter(), metrics.NewRegistry())
+
+	issue := func(sitekey, origin string) map[string]any {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/v1/public/challenge/issue", strings.NewReader(`{"sitekey":"`+sitekey+`"}`))
+		req.RemoteAddr = "198.51.100.40:4444"
+		req.Header.Set("Origin", origin)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("issue %s status=%d body=%s", sitekey, rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode issue: %v", err)
+		}
+		return out["challenge"].(map[string]any)
+	}
+
+	verifyForm := func(secret, token string) map[string]any {
+		t.Helper()
+		form := url.Values{"secret": {secret}, "response": {token}}
+		req := httptest.NewRequest(http.MethodPost, "/v1/siteverify", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("verify status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode verify: %v", err)
+		}
+		return out
+	}
+
+	// 1. ALTCHA token from sitekey_A must be rejected when submitted with secret_B.
+	tokA := solveAltchaChallenge(t, issue("sitekey_A", "https://site-a.example"))
+	vrCross := verifyForm("secret_B_long_value", tokA)
+	if vrCross["success"] != false || vrCross["reason"] != "sitekey_mismatch" {
+		t.Fatalf("expected sitekey_mismatch for sitekey_A token + secret_B, got %+v", vrCross)
+	}
+	// The rejected cross-site attempt must not burn sitekey_A's token.
+	vrValidA := verifyForm("secret_A_long_value", tokA)
+	if vrValidA["success"] != true {
+		t.Fatalf("expected sitekey_A token to remain valid for secret_A, got %+v", vrValidA)
+	}
+
+	// 2. Cap.js token from sitekey_C_cap must be rejected when submitted with secret_A.
+	tokC := solveCapChallenge(t, issue("sitekey_C_cap", "https://site-c.example"))
+	vrCapCross := verifyForm("secret_A_long_value", tokC)
+	if vrCapCross["success"] != false || vrCapCross["reason"] != "sitekey_mismatch" {
+		t.Fatalf("expected sitekey_mismatch for cap token + secret_A, got %+v", vrCapCross)
+	}
+	vrValidC := verifyForm("secret_C_cap_value", tokC)
+	if vrValidC["success"] != true {
+		t.Fatalf("expected cap token to remain valid for secret_C_cap, got %+v", vrValidC)
+	}
+}
+
+func TestRedTeamReplayOversizedAndOriginHardening(t *testing.T) {
+	srv, ms := newTestServer(t, "hmac-redteam", nil)
+	defer ms.Close()
+
+	// 1. Duplicate token replay: first verify succeeds, second returns replay error.
+	issueReq := httptest.NewRequest(http.MethodPost, "/v1/public/challenge/issue", strings.NewReader(`{"sitekey":"wy_altcha"}`))
+	issueReq.RemoteAddr = "198.51.100.50:5555"
+	issueReq.Header.Set("Origin", "https://example.com")
+	issueRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(issueRec, issueReq)
+	if issueRec.Code != http.StatusOK {
+		t.Fatalf("issue status=%d", issueRec.Code)
+	}
+	var issued map[string]any
+	_ = json.Unmarshal(issueRec.Body.Bytes(), &issued)
+	tok := solveAltchaChallenge(t, issued["challenge"].(map[string]any))
+
+	doVerify := func() map[string]any {
+		body, _ := json.Marshal(map[string]any{"secret": "sec_altcha", "token": tok})
+		req := httptest.NewRequest(http.MethodPost, "/v1/verify", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return out
+	}
+
+	first := doVerify()
+	if first["success"] != true {
+		t.Fatalf("first verify expected success=true, got %+v", first)
+	}
+	second := doVerify()
+	if second["success"] != false || second["reason"] != "challenge_replayed_or_unknown" {
+		t.Fatalf("second verify expected replay rejection, got %+v", second)
+	}
+	codes, _ := second["error-codes"].([]any)
+	if len(codes) != 1 || codes[0] != "timeout-or-duplicate" {
+		t.Fatalf("second verify expected timeout-or-duplicate, got %+v", codes)
+	}
+
+	// 2. Oversized body (>32 KB) rejected with 413 on both issue and siteverify.
+	oversized := bytes.Repeat([]byte("x"), maxBodyBytes+64)
+	for _, endpoint := range []string{"/v1/public/challenge/issue", "/v1/siteverify"} {
+		req := httptest.NewRequest(http.MethodPost, endpoint, bytes.NewReader(oversized))
+		req.Header.Set("Origin", "https://example.com")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("POST %s oversized body expected 413, got %d", endpoint, rec.Code)
+		}
+	}
+
+	// 3. Strict Origin anti-harvesting guard (Origin: null, evil subdomain, missing headers).
+	badCases := []struct {
+		name    string
+		origin  string
+		referer string
+	}{
+		{"null_origin", "null", ""},
+		{"null_origin_with_valid_referer", "null", "https://example.com/form"},
+		{"evil_subdomain_suffix", "https://example.com.evil.com", ""},
+		{"evil_wildcard_concat", "https://evilexample.org", ""},
+		{"userinfo_spoof", "https://example.com@evil.com", ""},
+		{"missing_origin_and_referer", "", ""},
+		{"forged_referer_only", "", "https://example.com.evil.com/page"},
+	}
+	for _, tc := range badCases {
+		req := httptest.NewRequest(http.MethodPost, "/v1/public/challenge/issue", strings.NewReader(`{"sitekey":"wy_altcha"}`))
+		req.RemoteAddr = "198.51.100.51:5555"
+		if tc.origin != "" {
+			req.Header.Set("Origin", tc.origin)
+		}
+		if tc.referer != "" {
+			req.Header.Set("Referer", tc.referer)
+		}
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("case %s expected 403, got %d body=%s", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Preflight OPTIONS with null or evil subdomain Origin must return 403.
+	for _, badOrigin := range []string{"null", "https://example.com.evil.com"} {
+		req := httptest.NewRequest(http.MethodOptions, "/v1/public/challenge/issue", nil)
+		req.Header.Set("Origin", badOrigin)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("OPTIONS origin=%q expected 403, got %d", badOrigin, rec.Code)
+		}
+	}
+}
+
+func TestWidgetJSGzipAndETag304(t *testing.T) {
+	srv, ms := newTestServer(t, "hmac-widget-gzip", nil)
+	defer ms.Close()
+
+	// 1. Request with Accept-Encoding: gzip receives pre-compressed gzip + ETag + Vary.
+	reqGz := httptest.NewRequest(http.MethodGet, "/v1/public/widget.js", nil)
+	reqGz.Header.Set("Accept-Encoding", "br, gzip, deflate")
+	recGz := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recGz, reqGz)
+	if recGz.Code != http.StatusOK {
+		t.Fatalf("gzip widget status = %d", recGz.Code)
+	}
+	if recGz.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("expected Content-Encoding: gzip, got %q", recGz.Header().Get("Content-Encoding"))
+	}
+	if recGz.Header().Get("Vary") != "Accept-Encoding" {
+		t.Fatalf("expected Vary: Accept-Encoding, got %q", recGz.Header().Get("Vary"))
+	}
+	etag := recGz.Header().Get("ETag")
+	if etag == "" {
+		t.Fatalf("expected non-empty ETag header")
+	}
+
+	zr, err := gzip.NewReader(bytes.NewReader(recGz.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("gzip.NewReader: %v", err)
+	}
+	defer zr.Close()
+	decompressed, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatalf("read gzip body: %v", err)
+	}
+	if !strings.Contains(string(decompressed), "wordyeahChallenge") {
+		t.Fatalf("decompressed widget missing wordyeahChallenge")
+	}
+
+	// 2. Conditional GET with matching ETag (exact and weak) returns 304 Not Modified.
+	for _, inm := range []string{etag, "W/" + etag, `"other", ` + etag} {
+		req304 := httptest.NewRequest(http.MethodGet, "/v1/public/widget.js", nil)
+		req304.Header.Set("Accept-Encoding", "gzip")
+		req304.Header.Set("If-None-Match", inm)
+		rec304 := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec304, req304)
+		if rec304.Code != http.StatusNotModified {
+			t.Fatalf("If-None-Match=%q expected 304, got %d", inm, rec304.Code)
+		}
+		if rec304.Body.Len() != 0 {
+			t.Fatalf("304 response must have empty body, got %d bytes", rec304.Body.Len())
+		}
+	}
+
+	// 3. Accept-Encoding: gzip;q=0 returns uncompressed JS.
+	reqRaw := httptest.NewRequest(http.MethodGet, "/v1/public/widget.js", nil)
+	reqRaw.Header.Set("Accept-Encoding", "gzip;q=0")
+	recRaw := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recRaw, reqRaw)
+	if recRaw.Code != http.StatusOK || recRaw.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("gzip;q=0 expected plain 200, got code=%d ce=%q", recRaw.Code, recRaw.Header().Get("Content-Encoding"))
+	}
+	if !bytes.Equal(recRaw.Body.Bytes(), decompressed) {
+		t.Fatalf("raw widget body mismatch vs decompressed gzip body")
+	}
+
+	// 4. HEAD with gzip returns 200, Content-Encoding: gzip, and empty body.
+	reqHead := httptest.NewRequest(http.MethodHead, "/v1/public/widget.js", nil)
+	reqHead.Header.Set("Accept-Encoding", "gzip")
+	recHead := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recHead, reqHead)
+	if recHead.Code != http.StatusOK || recHead.Header().Get("Content-Encoding") != "gzip" || recHead.Body.Len() != 0 {
+		t.Fatalf("HEAD gzip failed: code=%d ce=%q len=%d", recHead.Code, recHead.Header().Get("Content-Encoding"), recHead.Body.Len())
 	}
 }

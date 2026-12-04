@@ -178,8 +178,149 @@
     });
   }
 
+  function isPowV2(c) {
+    return !!(c && (c.provider === "wordyeah-pow-v2" || (c.version === 2 && Array.isArray(c.challenges))));
+  }
+
+  function encodeV2(c, solutions) {
+    var chs = c.challenges || [];
+    var cnt = +c.count || chs.length;
+    var sm = +c.submax || 50000;
+    return btoa(
+      JSON.stringify({
+        algorithm: c.algorithm || "SHA-256",
+        version: 2,
+        salt: c.salt || "",
+        count: cnt,
+        submax: sm,
+        challenges: chs,
+        solutions: solutions,
+        signature: String(c.signature || "")
+      })
+    );
+  }
+
+  async function solveSubV2(idx, salt, target, submax, endMs, yieldFn) {
+    var cs = typeof crypto !== "undefined" && crypto && crypto.subtle;
+    if (!cs) throw { code: "webcrypto_unavailable" };
+    if (Date.now() >= endMs) throw { code: "timeout" };
+    var te = new TextEncoder();
+    var pfx = salt + ":" + idx + ":";
+    for (var n = 0; n <= submax; n++) {
+      if (n && n % 2000 === 0) {
+        if (Date.now() >= endMs) throw { code: "timeout" };
+        if (yieldFn) await yieldFn();
+      }
+      var b = await cs.digest("SHA-256", te.encode(pfx + n));
+      var a = new Uint8Array(b);
+      var out = "";
+      for (var k = 0; k < a.length; k++) out += (a[k] + 256).toString(16).slice(1);
+      if (out === target) return n;
+    }
+    throw { code: "unsolved" };
+  }
+
+  async function coreV2(c, ms, yieldFn) {
+    var chs = c.challenges || [];
+    var cnt = +c.count || chs.length;
+    var sm = +c.submax || 50000;
+    var sl = c.salt || "";
+    var end = Date.now() + ms;
+    if (!cnt || chs.length < cnt) throw { code: "unsolved" };
+    var sol = new Array(cnt);
+    for (var i = 0; i < cnt; i++) {
+      sol[i] = await solveSubV2(i, sl, chs[i], sm, end, yieldFn);
+      if (yieldFn) await yieldFn();
+    }
+    return encodeV2(c, sol);
+  }
+
+  function solveV2InWorkers(c, ms) {
+    if (!(g.Worker && g.Blob && g.URL && g.URL.createObjectURL)) {
+      return Promise.reject(1);
+    }
+    var chs = c.challenges || [];
+    var cnt = +c.count || chs.length;
+    var sm = +c.submax || 50000;
+    var sl = c.salt || "";
+    if (!cnt || chs.length < cnt) return Promise.reject({ code: "unsolved" });
+
+    return new Promise(function (resolve, reject) {
+      var url, timer, workers = [], cleaned = false;
+      var next = 0, done = 0, sol = new Array(cnt);
+      var end = Date.now() + ms;
+      var hc = (g.navigator && g.navigator.hardwareConcurrency) || 2;
+      var poolSize = Math.max(1, Math.min(hc, 4, cnt));
+
+      function cleanup() {
+        if (cleaned) return;
+        cleaned = true;
+        clearTimeout(timer);
+        for (var j = 0; j < workers.length; j++) {
+          try { workers[j].terminate(); } catch (_) {}
+        }
+        workers.length = 0;
+        if (url) {
+          try { g.URL.revokeObjectURL(url); } catch (_) {}
+          url = null;
+        }
+      }
+
+      function fail(err) {
+        if (cleaned) return;
+        cleanup();
+        reject(err);
+      }
+
+      function assign(w) {
+        if (cleaned || next >= cnt) return;
+        var idx = next++;
+        w.postMessage([idx, sl, chs[idx], sm, end]);
+      }
+
+      try {
+        var body =
+          "var fn=" + solveSubV2.toString() + ";" +
+          "onmessage=async function(e){var d=e.data;try{postMessage([1,d[0],await fn(d[0],d[1],d[2],d[3],d[4])])}catch(k){postMessage([0,d[0],k&&k.code?k:1])}}";
+        url = g.URL.createObjectURL(new g.Blob([body], { type: "application/javascript" }));
+        timer = setTimeout(function () { fail({ code: "timeout" }); }, ms);
+        for (var p = 0; p < poolSize; p++) {
+          (function () {
+            var w = new g.Worker(url);
+            workers.push(w);
+            w.onmessage = function (e) {
+              if (cleaned) return;
+              var m = e && e.data;
+              if (m && m[0] === 1) {
+                sol[m[1]] = m[2];
+                done++;
+                if (done === cnt) {
+                  cleanup();
+                  resolve(encodeV2(c, sol));
+                } else {
+                  assign(w);
+                }
+              } else {
+                fail(m ? m[2] : 1);
+              }
+            };
+            w.onerror = function () { fail(1); };
+            assign(w);
+          })();
+        }
+      } catch (_) {
+        fail(1);
+      }
+    });
+  }
+
   function solve(c, o) {
     var ms = +(o && o.timeoutMs) || 5000;
+    if (isPowV2(c)) {
+      return solveV2InWorkers(c, ms).catch(function (e) {
+        return e === 1 ? coreV2(c, ms, tick) : Promise.reject(e);
+      });
+    }
     return solveInWorker(c, ms).catch(function (e) {
       return e === 1 ? core(c, ms, tick) : Promise.reject(e);
     });
