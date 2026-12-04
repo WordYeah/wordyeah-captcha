@@ -1,0 +1,7 @@
+en:
+  js:
+    wordyeah_captcha:
+      title: "Human Verification"
+      required_hint: "Complete the verification widget before creating your account."
+      degraded_notice: "Verification service is temporarily degraded; continuing with fallback protection."
+      load_failed: "Verification widget could not be loaded. Please refresh or retry."

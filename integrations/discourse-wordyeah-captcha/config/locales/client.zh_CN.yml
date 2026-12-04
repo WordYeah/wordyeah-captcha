@@ -1,0 +1,7 @@
+zh_CN:
+  js:
+    wordyeah_captcha:
+      title: "人机验证"
+      required_hint: "提交注册前请先完成人机验证。"
+      degraded_notice: "验证服务暂时降级，将继续完成注册流程。"
+      load_failed: "验证组件加载失败，请刷新页面后重试。"

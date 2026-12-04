@@ -1,0 +1,18 @@
+en:
+  site_settings:
+    wordyeah_captcha_enabled: "Enable WordYeah Captcha verification for this Discourse forum."
+    wordyeah_captcha_sitekey: "WordYeah Captcha public sitekey issued for this forum."
+    wordyeah_captcha_secret: "WordYeah Captcha server-side secret key (never exposed to browser clients)."
+    wordyeah_captcha_endpoint: "Primary challenge issue API endpoint URL."
+    wordyeah_captcha_fallback_endpoint: "Fallback challenge issue API endpoint URL used when the primary node fails."
+    wordyeah_captcha_widget_url: "Primary WordYeah Captcha browser widget script URL."
+    wordyeah_captcha_fallback_widget_url: "Fallback WordYeah Captcha browser widget script URL loaded on primary script error."
+    wordyeah_captcha_verify_url: "Primary server-side siteverify endpoint URL."
+    wordyeah_captcha_fallback_verify_url: "Fallback server-side siteverify endpoint URL used on primary timeout or HTTP 5xx."
+    wordyeah_captcha_protect_signup: "Require WordYeah Captcha verification on new user registration."
+    wordyeah_captcha_fail_open: "Allow signup when both verification nodes fail or time out after 3 seconds."
+  wordyeah_captcha:
+    errors:
+      missing_token: "Please complete the human verification challenge before creating your account."
+      replayed_or_expired: "Verification expired or already used. Please complete the challenge again."
+      verification_failed: "Human verification failed. Please retry the challenge."

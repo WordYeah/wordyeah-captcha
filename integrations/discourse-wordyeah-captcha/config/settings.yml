@@ -1,0 +1,31 @@
+plugins:
+  wordyeah_captcha_enabled:
+    default: false
+    client: true
+  wordyeah_captcha_sitekey:
+    default: ""
+    client: true
+  wordyeah_captcha_secret:
+    default: ""
+    secret: true
+  wordyeah_captcha_endpoint:
+    default: "https://captcha.wenpai.net/v1/public/challenge/issue"
+    client: true
+  wordyeah_captcha_fallback_endpoint:
+    default: "https://captcha.wuyan.org/v1/public/challenge/issue"
+    client: true
+  wordyeah_captcha_widget_url:
+    default: "https://captcha.wenpai.net/v1/public/widget.js"
+    client: true
+  wordyeah_captcha_fallback_widget_url:
+    default: "https://captcha.wuyan.org/v1/public/widget.js"
+    client: true
+  wordyeah_captcha_verify_url:
+    default: "https://captcha.wenpai.net/v1/siteverify"
+  wordyeah_captcha_fallback_verify_url:
+    default: "https://captcha.wuyan.org/v1/siteverify"
+  wordyeah_captcha_protect_signup:
+    default: true
+    client: true
+  wordyeah_captcha_fail_open:
+    default: true

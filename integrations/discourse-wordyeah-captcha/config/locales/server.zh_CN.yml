@@ -1,0 +1,18 @@
+zh_CN:
+  site_settings:
+    wordyeah_captcha_enabled: "启用 WordYeah 无言验证码插件。"
+    wordyeah_captcha_sitekey: "当前论坛的 WordYeah 公开站点密钥（Sitekey）。"
+    wordyeah_captcha_secret: "当前论坛的 WordYeah 服务端密钥（Secret，仅限后端使用，绝不下发至浏览器）。"
+    wordyeah_captcha_endpoint: "主节点挑战签发接口地址。"
+    wordyeah_captcha_fallback_endpoint: "主节点不可用时自动切换的备用挑战签发接口地址。"
+    wordyeah_captcha_widget_url: "主节点浏览器验证组件脚本地址。"
+    wordyeah_captcha_fallback_widget_url: "主节点脚本加载失败时自动回退的备用组件脚本地址。"
+    wordyeah_captcha_verify_url: "主节点服务端校验接口（siteverify）地址。"
+    wordyeah_captcha_fallback_verify_url: "主节点超时或返回 5xx 时自动切换的备用服务端校验接口地址。"
+    wordyeah_captcha_protect_signup: "在新用户注册时启用 WordYeah 验证码校验。"
+    wordyeah_captcha_fail_open: "主备节点均在 3 秒内超时或异常时放行注册（Fail-Open），避免阻断正常用户。"
+  wordyeah_captcha:
+    errors:
+      missing_token: "请先完成人机验证后再提交注册。"
+      replayed_or_expired: "验证凭证已过期或已使用，请重新完成人机验证。"
+      verification_failed: "人机验证未通过，请重试。"
