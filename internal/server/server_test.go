@@ -284,3 +284,111 @@ func TestCapEndToEndDegradeOriginCORSAndBodyLimit(t *testing.T) {
 		t.Fatalf("expected 202 degrade, got %d", degRec.Code)
 	}
 }
+
+func TestPassiveRiskEscalationHTTPIntegration(t *testing.T) {
+	srv, ms := newTestServer(t, "hmac-risk-test", nil)
+	defer ms.Close()
+
+	issue := func(remoteAddr string, headers map[string]string) (*httptest.ResponseRecorder, map[string]any) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/v1/public/challenge/issue", strings.NewReader(`{"sitekey":"wy_altcha"}`))
+		req.RemoteAddr = remoteAddr
+		req.Header.Set("Origin", "https://example.com")
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+		req.Header.Set("Accept", "application/json, */*")
+		req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+		for k, v := range headers {
+			if v == "" {
+				req.Header.Del(k)
+			} else {
+				req.Header.Set(k, v)
+			}
+		}
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("issue status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode issue: %v", err)
+		}
+		return rec, out
+	}
+
+	// 1. Normal browser request stays at baseline (normal tier, maxnumber=1000).
+	recNorm, bodyNorm := issue("198.51.100.10:50001", nil)
+	if got := recNorm.Header().Get(adaptive.HeaderRiskTier); got != string(adaptive.RiskTierNormal) {
+		t.Fatalf("normal request expected %s=normal, got %q", adaptive.HeaderRiskTier, got)
+	}
+	chNorm := bodyNorm["challenge"].(map[string]any)
+	if int(chNorm["maxnumber"].(float64)) != 1000 || int(bodyNorm["escalation_tier"].(float64)) != 0 {
+		t.Fatalf("normal request expected baseline maxnumber=1000 tier=0, got max=%v tier=%v", chNorm["maxnumber"], bodyNorm["escalation_tier"])
+	}
+
+	// 2. Untrusted client spoofing X-WordYeah-Risk-Score: 99 and ASN risk MUST be ignored.
+	recSpoof, bodySpoof := issue("198.51.100.11:50002", map[string]string{
+		adaptive.HeaderRiskScore: "99",
+		adaptive.HeaderASNRisk:   "high",
+	})
+	if got := recSpoof.Header().Get(adaptive.HeaderRiskTier); got != string(adaptive.RiskTierNormal) {
+		t.Fatalf("spoofed headers from untrusted peer must be ignored, got tier=%q", got)
+	}
+	chSpoof := bodySpoof["challenge"].(map[string]any)
+	if int(chSpoof["maxnumber"].(float64)) != 1000 || int(bodySpoof["escalation_tier"].(float64)) != 0 {
+		t.Fatalf("spoofed request should stay at baseline, got max=%v tier=%v", chSpoof["maxnumber"], bodySpoof["escalation_tier"])
+	}
+
+	// 3. Trusted proxy (127.0.0.1) injecting edge risk score escalates without blocking.
+	recTrustedElev, bodyTrustedElev := issue("127.0.0.1:50003", map[string]string{
+		"X-Forwarded-For":        "203.0.113.20",
+		adaptive.HeaderRiskScore: "50",
+	})
+	if got := recTrustedElev.Header().Get(adaptive.HeaderRiskTier); got != string(adaptive.RiskTierElevated) {
+		t.Fatalf("trusted proxy score=50 expected elevated, got %q", got)
+	}
+	chTrustedElev := bodyTrustedElev["challenge"].(map[string]any)
+	if int(chTrustedElev["maxnumber"].(float64)) != adaptive.RiskElevatedMaxNumber || int(bodyTrustedElev["escalation_tier"].(float64)) != 1 {
+		t.Fatalf("trusted proxy elevated expected max=%d tier=1, got max=%v tier=%v", adaptive.RiskElevatedMaxNumber, chTrustedElev["maxnumber"], bodyTrustedElev["escalation_tier"])
+	}
+
+	recTrustedHigh, bodyTrustedHigh := issue("127.0.0.1:50004", map[string]string{
+		"X-Forwarded-For":        "203.0.113.21",
+		adaptive.HeaderRiskScore: "85",
+	})
+	if got := recTrustedHigh.Header().Get(adaptive.HeaderRiskTier); got != string(adaptive.RiskTierHigh) {
+		t.Fatalf("trusted proxy score=85 expected high, got %q", got)
+	}
+	chTrustedHigh := bodyTrustedHigh["challenge"].(map[string]any)
+	if int(chTrustedHigh["maxnumber"].(float64)) != adaptive.RiskHighMaxNumber || int(bodyTrustedHigh["escalation_tier"].(float64)) != 2 {
+		t.Fatalf("trusted proxy high expected max=%d tier=2, got max=%v tier=%v", adaptive.RiskHighMaxNumber, chTrustedHigh["maxnumber"], bodyTrustedHigh["escalation_tier"])
+	}
+
+	// 4. Headless UA escalates PoW difficulty and never blocks (HTTP 200).
+	recHeadless, bodyHeadless := issue("198.51.100.12:50005", map[string]string{
+		"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) HeadlessChrome/130.0.0.0 Safari/537.36",
+	})
+	if got := recHeadless.Header().Get(adaptive.HeaderRiskTier); got != string(adaptive.RiskTierElevated) {
+		t.Fatalf("headless UA expected elevated, got %q", got)
+	}
+	chHeadless := bodyHeadless["challenge"].(map[string]any)
+	if int(chHeadless["maxnumber"].(float64)) != adaptive.RiskElevatedMaxNumber {
+		t.Fatalf("headless UA expected max=%d, got %v", adaptive.RiskElevatedMaxNumber, chHeadless["maxnumber"])
+	}
+
+	// 5. Burst escalation for a single normal browser IP: 4th -> elevated, 7th -> high.
+	for i := 1; i <= 7; i++ {
+		recBurst, bodyBurst := issue("198.51.100.99:51000", nil)
+		tier := recBurst.Header().Get(adaptive.HeaderRiskTier)
+		ch := bodyBurst["challenge"].(map[string]any)
+		maxNum := int(ch["maxnumber"].(float64))
+		switch {
+		case i <= 3 && (tier != string(adaptive.RiskTierNormal) || maxNum != 1000):
+			t.Fatalf("burst req %d expected normal/1000, got %s/%d", i, tier, maxNum)
+		case i >= 4 && i <= 6 && (tier != string(adaptive.RiskTierElevated) || maxNum != adaptive.RiskElevatedMaxNumber):
+			t.Fatalf("burst req %d expected elevated/%d, got %s/%d", i, adaptive.RiskElevatedMaxNumber, tier, maxNum)
+		case i == 7 && (tier != string(adaptive.RiskTierHigh) || maxNum != adaptive.RiskHighMaxNumber):
+			t.Fatalf("burst req %d expected high/%d, got %s/%d", i, adaptive.RiskHighMaxNumber, tier, maxNum)
+		}
+	}
+}

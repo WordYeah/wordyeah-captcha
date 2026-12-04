@@ -2,7 +2,9 @@ package server
 
 import (
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -258,6 +260,16 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	trustedProxy := s.cfg.IsTrustedProxy(parseRemotePeerAddr(r.RemoteAddr))
+	assessment := adaptive.AssessRisk(r, decision.Tier, trustedProxy)
+	decision, riskTier := adaptive.ApplyRiskEscalation(
+		decision,
+		sk.MaxNumber,
+		sk.Difficulty,
+		sk.GraceEscalated,
+		assessment,
+	)
+
 	provider := sk.Provider
 	if reqProv := strings.TrimSpace(mapString(body, "provider")); reqProv != "" {
 		provider = strings.ToLower(reqProv)
@@ -287,6 +299,7 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	w.Header().Set(adaptive.HeaderRiskTier, string(riskTier))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"challenge_id":    issued.ChallengeID,
 		"provider":        issued.Provider,
@@ -361,4 +374,21 @@ func (s *Server) handleDegrade(w http.ResponseWriter, r *http.Request) {
 		"reason":           reason,
 		"sitekey":          sk.Sitekey,
 	})
+}
+
+func parseRemotePeerAddr(remoteAddr string) netip.Addr {
+	remoteAddr = strings.TrimSpace(remoteAddr)
+	if remoteAddr == "" {
+		return netip.Addr{}
+	}
+	host := remoteAddr
+	if h, _, err := net.SplitHostPort(remoteAddr); err == nil {
+		host = h
+	}
+	host = strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(host), "]"), "[")
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return netip.Addr{}
+	}
+	return addr.Unmap()
 }
