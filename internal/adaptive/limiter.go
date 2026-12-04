@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"hash"
 	"net/netip"
 	"sync"
 	"time"
@@ -12,11 +13,22 @@ import (
 
 const (
 	windowDuration          = 60 * time.Second
+	windowSeconds           = int64(60)
 	subnetTier1Threshold    = 12
 	subnetTier2Threshold    = 25
 	globalBurstThreshold    = 200
 	maxEscalatedAltchaBound = 500000
 	maxEscalatedCapDiff     = 6
+
+	limiterShardCount  = 64
+	maxEntriesPerShard = 1024
+	maxLimiterEntries  = limiterShardCount * maxEntriesPerShard
+
+	sitekeyShardCount  = 16
+	maxSitekeysPerPart = 1024
+
+	counterKindIP     uint8 = 0
+	counterKindSubnet uint8 = 1
 )
 
 // Decision is the result of evaluating rate limits and adaptive difficulty.
@@ -31,40 +43,100 @@ type Decision struct {
 	Whitelisted   bool
 }
 
+type counterKey struct {
+	kind    uint8
+	sitekey string
+	hash    string
+}
+
+// windowCounter is a fixed-size two-bucket approximate sliding-window counter.
+type windowCounter struct {
+	prevCount   uint32
+	currCount   uint32
+	windowStart int64
+}
+
+func (c *windowCounter) advance(curWin int64) {
+	if c.windowStart == curWin {
+		return
+	}
+	if c.windowStart == curWin-windowSeconds {
+		c.prevCount = c.currCount
+		c.currCount = 0
+		c.windowStart = curWin
+		return
+	}
+	c.prevCount = 0
+	c.currCount = 0
+	c.windowStart = curWin
+}
+
+func (c *windowCounter) estimate(elapsed int64) int {
+	est := int(c.currCount)
+	if c.prevCount > 0 {
+		rem := windowSeconds - elapsed
+		if rem > 0 {
+			est += int((uint64(c.prevCount) * uint64(rem)) / uint64(windowSeconds))
+		}
+	}
+	return est
+}
+
+type limiterShard struct {
+	mu      sync.Mutex
+	entries map[counterKey]windowCounter
+}
+
+type sitekeyShard struct {
+	mu      sync.Mutex
+	entries map[string]windowCounter
+}
+
 // Limiter implements 3-level sliding-window rate limiting and adaptive
 // difficulty escalation using salted IP and subnet (/24 IPv4, /64 IPv6) hashes.
 // Plaintext IPs are never stored.
 type Limiter struct {
-	mu          sync.Mutex
-	salt        []byte
-	ipHits      map[string][]time.Time
-	subnetHits  map[string][]time.Time
-	sitekeyHits map[string][]time.Time
-	nowFunc     func() time.Time
-	lastCleanup time.Time
+	salt         []byte
+	macPool      sync.Pool
+	shards       [limiterShardCount]limiterShard
+	sitekeyParts [sitekeyShardCount]sitekeyShard
+	nowFunc      func() time.Time
+}
+
+type pooledMAC struct {
+	h   hash.Hash
+	buf [64]byte
+	sum [sha256.Size]byte
 }
 
 // NewLimiter creates a Limiter with a fresh per-process random salt.
 func NewLimiter() *Limiter {
 	salt := make([]byte, 32)
 	_, _ = rand.Read(salt)
-	now := time.Now().UTC()
-	return &Limiter{
-		salt:        salt,
-		ipHits:      make(map[string][]time.Time),
-		subnetHits:  make(map[string][]time.Time),
-		sitekeyHits: make(map[string][]time.Time),
-		nowFunc:     func() time.Time { return time.Now().UTC() },
-		lastCleanup: now,
+	l := &Limiter{
+		salt:    salt,
+		nowFunc: func() time.Time { return time.Now().UTC() },
 	}
+	l.macPool.New = func() any {
+		return &pooledMAC{
+			h: hmac.New(sha256.New, l.salt),
+		}
+	}
+	for i := range l.shards {
+		l.shards[i].entries = make(map[counterKey]windowCounter, 64)
+	}
+	for i := range l.sitekeyParts {
+		l.sitekeyParts[i].entries = make(map[string]windowCounter, 16)
+	}
+	return l
 }
 
 // Evaluate checks per-IP rate limits, records the request under salted IP,
 // salted subnet (/24 or /64), and sitekey counters, and computes adaptive PoW parameters.
 func (l *Limiter) Evaluate(sitekey string, ip netip.Addr, whitelisted bool, rateLimitPerMin, baseMaxNumber, baseDifficulty int) Decision {
 	now := l.nowFunc()
-	ipHash := l.HashIP(ip)
-	subnetHash := l.HashSubnet(ip)
+	ipHash, ipShardIdx := l.hashIPWithShard(ip)
+	subnetHash, subShardIdx := l.hashSubnetWithShard(ip)
 
 	if whitelisted {
 		return Decision{
@@ -82,21 +154,17 @@ func (l *Limiter) Evaluate(sitekey string, ip netip.Addr, whitelisted bool, rate
 		rateLimitPerMin = 60
 	}
 
-	ipKey := sitekey + ":" + ipHash
-	subKey := sitekey + ":" + subnetHash
+	nowSec := now.Unix()
+	curWin := (nowSec / windowSeconds) * windowSeconds
+	elapsed := nowSec - curWin
 
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	if now.Sub(l.lastCleanup) >= 2*time.Minute {
-		l.pruneAllLocked(now)
-		l.lastCleanup = now
-	}
-
-	ipWindow := pruneSlice(l.ipHits[ipKey], now)
-	if len(ipWindow) >= rateLimitPerMin {
-		l.ipHits[ipKey] = ipWindow
-		retry := retryAfterSeconds(ipWindow[0], now)
+	ipKey := counterKey{kind: counterKindIP, sitekey: sitekey, hash: ipHash}
+	ipCount, allowed := l.checkAndIncShard(ipShardIdx, ipKey, curWin, elapsed, rateLimitPerMin)
+	if !allowed {
+		retry := int(windowSeconds - elapsed)
+		if retry < 1 {
+			retry = 1
+		}
 		return Decision{
 			Allowed:       false,
 			RetryAfterSec: retry,
@@ -105,16 +173,11 @@ func (l *Limiter) Evaluate(sitekey string, ip netip.Addr, whitelisted bool, rate
 		}
 	}
 
-	ipWindow = append(ipWindow, now)
-	l.ipHits[ipKey] = ipWindow
+	subKey := counterKey{kind: counterKindSubnet, sitekey: sitekey, hash: subnetHash}
+	subCount := l.incShard(subShardIdx, subKey, curWin, elapsed)
+	skCount := l.incSitekey(sitekey, curWin, elapsed)
 
-	subWindow := append(pruneSlice(l.subnetHits[subKey], now), now)
-	l.subnetHits[subKey] = subWindow
-
-	skWindow := append(pruneSlice(l.sitekeyHits[sitekey], now), now)
-	l.sitekeyHits[sitekey] = skWindow
-
-	tier := computeTier(len(ipWindow), len(subWindow), len(skWindow))
+	tier := computeTier(ipCount, subCount, skCount)
 	effMax, effDiff := scaleDifficulty(baseMaxNumber, baseDifficulty, tier)
 
 	return Decision{
@@ -127,32 +190,214 @@ func (l *Limiter) Evaluate(sitekey string, ip netip.Addr, whitelisted bool, rate
 	}
 }
 
+func (l *Limiter) checkAndIncShard(shardIdx uint8, key counterKey, curWin, elapsed int64, limit int) (int, bool) {
+	s := &l.shards[shardIdx]
+	s.mu.Lock()
+	c, exists := s.entries[key]
+	if exists {
+		c.advance(curWin)
+	} else {
+		c.windowStart = curWin
+	}
+	est := c.estimate(elapsed)
+	if est >= limit {
+		if exists {
+			s.entries[key] = c
+		}
+		s.mu.Unlock()
+		return est, false
+	}
+	if !exists && len(s.entries) >= maxEntriesPerShard {
+		evictShardLocked(s.entries, curWin, maxEntriesPerShard/16)
+	}
+	c.currCount++
+	s.entries[key] = c
+	count := c.estimate(elapsed)
+	s.mu.Unlock()
+	return count, true
+}
+
+func (l *Limiter) incShard(shardIdx uint8, key counterKey, curWin, elapsed int64) int {
+	s := &l.shards[shardIdx]
+	s.mu.Lock()
+	c, exists := s.entries[key]
+	if exists {
+		c.advance(curWin)
+	} else {
+		if len(s.entries) >= maxEntriesPerShard {
+			evictShardLocked(s.entries, curWin, maxEntriesPerShard/16)
+		}
+		c.windowStart = curWin
+	}
+	c.currCount++
+	s.entries[key] = c
+	count := c.estimate(elapsed)
+	s.mu.Unlock()
+	return count
+}
+
+func (l *Limiter) incSitekey(sitekey string, curWin, elapsed int64) int {
+	s := &l.sitekeyParts[fnv64a(sitekey)&(sitekeyShardCount-1)]
+	s.mu.Lock()
+	c, exists := s.entries[sitekey]
+	if exists {
+		c.advance(curWin)
+	} else {
+		if len(s.entries) >= maxSitekeysPerPart {
+			evictSitekeyLocked(s.entries, curWin, maxSitekeysPerPart/16)
+		}
+		c.windowStart = curWin
+	}
+	c.currCount++
+	s.entries[sitekey] = c
+	count := c.estimate(elapsed)
+	s.mu.Unlock()
+	return count
+}
+
+func evictShardLocked(entries map[counterKey]windowCounter, curWin int64, target int) {
+	if target < 1 {
+		target = 1
+	}
+	expireCutoff := curWin - windowSeconds
+	for k, c := range entries {
+		if c.windowStart < expireCutoff {
+			delete(entries, k)
+		}
+	}
+	if len(entries) < maxEntriesPerShard {
+		return
+	}
+	var minStart int64
+	first := true
+	for _, c := range entries {
+		if first || c.windowStart < minStart {
+			minStart = c.windowStart
+			first = false
+		}
+	}
+	evicted := 0
+	for k, c := range entries {
+		if c.windowStart == minStart {
+			delete(entries, k)
+			evicted++
+			if evicted >= target {
+				return
+			}
+		}
+	}
+	for k := range entries {
+		delete(entries, k)
+		evicted++
+		if evicted >= target {
+			return
+		}
+	}
+}
+
+func evictSitekeyLocked(entries map[string]windowCounter, curWin int64, target int) {
+	if target < 1 {
+		target = 1
+	}
+	expireCutoff := curWin - windowSeconds
+	for k, c := range entries {
+		if c.windowStart < expireCutoff {
+			delete(entries, k)
+		}
+	}
+	if len(entries) < maxSitekeysPerPart {
+		return
+	}
+	evicted := 0
+	for k := range entries {
+		delete(entries, k)
+		evicted++
+		if evicted >= target {
+			return
+		}
+	}
+}
+
+func (l *Limiter) trackedEntries() int {
+	total := 0
+	for i := range l.shards {
+		l.shards[i].mu.Lock()
+		total += len(l.shards[i].entries)
+		l.shards[i].mu.Unlock()
+	}
+	return total
+}
+
 // HashIP returns a salted HMAC-SHA256 hex digest of an IP address.
 func (l *Limiter) HashIP(ip netip.Addr) string {
-	if !ip.IsValid() {
-		return l.saltedHash("unknown")
-	}
-	return l.saltedHash(ip.Unmap().String())
+	h, _ := l.hashIPWithShard(ip)
+	return h
 }
 
 // HashSubnet returns a salted HMAC-SHA256 hex digest of the IP's /24 (IPv4) or /64 (IPv6) prefix.
 func (l *Limiter) HashSubnet(ip netip.Addr) string {
-	if !ip.IsValid() {
-		return l.saltedHash("unknown-subnet")
-	}
-	ip = ip.Unmap()
-	bits := 64
-	if ip.Is4() {
-		bits = 24
-	}
-	pfx := netip.PrefixFrom(ip, bits).Masked()
-	return l.saltedHash(pfx.String())
+	h, _ := l.hashSubnetWithShard(ip)
+	return h
 }
 
-func (l *Limiter) saltedHash(val string) string {
-	mac := hmac.New(sha256.New, l.salt)
-	mac.Write([]byte(val))
-	return hex.EncodeToString(mac.Sum(nil))[:32]
+var (
+	unknownIPBytes     = []byte("unknown")
+	unknownSubnetBytes = []byte("unknown-subnet")
+)
+
+func (l *Limiter) hashIPWithShard(ip netip.Addr) (string, uint8) {
+	pm := l.macPool.Get().(*pooledMAC)
+	var data []byte
+	if !ip.IsValid() {
+		data = unknownIPBytes
+	} else {
+		data = ip.Unmap().AppendTo(pm.buf[:0])
+	}
+	h, shard := pm.hashAndShard(data)
+	l.macPool.Put(pm)
+	return h, shard
+}
+
+func (l *Limiter) hashSubnetWithShard(ip netip.Addr) (string, uint8) {
+	pm := l.macPool.Get().(*pooledMAC)
+	var data []byte
+	if !ip.IsValid() {
+		data = unknownSubnetBytes
+	} else {
+		ip = ip.Unmap()
+		bits := 64
+		if ip.Is4() {
+			bits = 24
+		}
+		pfx := netip.PrefixFrom(ip, bits).Masked()
+		data = pfx.AppendTo(pm.buf[:0])
+	}
+	h, shard := pm.hashAndShard(data)
+	l.macPool.Put(pm)
+	return h, shard
+}
+
+func (pm *pooledMAC) hashAndShard(val []byte) (string, uint8) {
+	pm.h.Reset()
+	_, _ = pm.h.Write(val)
+	sum := pm.h.Sum(pm.sum[:0])
+
+	var hexBuf [32]byte
+	hex.Encode(hexBuf[:], sum[:16])
+	return string(hexBuf[:]), sum[0] & (limiterShardCount - 1)
+}
+
+func fnv64a(s string) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	var h uint64 = offset64
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= prime64
+	}
+	return h
 }
 
 func computeTier(ipCount, subnetCount, sitekeyCount int) int {
@@ -198,56 +443,6 @@ func scaleDifficulty(baseMax, baseDiff, tier int) (int, int) {
 	default:
 		return baseMax, baseDiff
 	}
-}
-
-func pruneSlice(hits []time.Time, now time.Time) []time.Time {
-	cutoff := now.Add(-windowDuration)
-	idx := 0
-	for idx < len(hits) && !hits[idx].After(cutoff) {
-		idx++
-	}
-	if idx == 0 {
-		return hits
-	}
-	if idx >= len(hits) {
-		return nil
-	}
-	out := make([]time.Time, len(hits)-idx)
-	copy(out, hits[idx:])
-	return out
-}
-
-func (l *Limiter) pruneAllLocked(now time.Time) {
-	for k, v := range l.ipHits {
-		if kept := pruneSlice(v, now); len(kept) == 0 {
-			delete(l.ipHits, k)
-		} else {
-			l.ipHits[k] = kept
-		}
-	}
-	for k, v := range l.subnetHits {
-		if kept := pruneSlice(v, now); len(kept) == 0 {
-			delete(l.subnetHits, k)
-		} else {
-			l.subnetHits[k] = kept
-		}
-	}
-	for k, v := range l.sitekeyHits {
-		if kept := pruneSlice(v, now); len(kept) == 0 {
-			delete(l.sitekeyHits, k)
-		} else {
-			l.sitekeyHits[k] = kept
-		}
-	}
-}
-
-func retryAfterSeconds(oldest, now time.Time) int {
-	rem := windowDuration - now.Sub(oldest)
-	sec := int(rem.Seconds()) + 1
-	if sec < 1 {
-		sec = 1
-	}
-	return sec
 }
 
 func minInt(a, b int) int {

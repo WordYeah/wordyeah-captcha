@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestLimiterPerIPEscalationAndRateLimit(t *testing.T) {
@@ -100,4 +102,65 @@ func TestLimiterConcurrentRaceSafety(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestLimiterDDoSMemoryBound(t *testing.T) {
+	lim := NewLimiter()
+
+	// Verify HashIP / HashSubnet format and determinism.
+	sampleIP := netip.MustParseAddr("198.51.100.42")
+	h1 := lim.HashIP(sampleIP)
+	h2 := lim.HashIP(sampleIP)
+	if len(h1) != 32 || h1 != h2 {
+		t.Fatalf("expected deterministic 32-char hex HashIP, got %q vs %q", h1, h2)
+	}
+	sh1 := lim.HashSubnet(sampleIP)
+	sh2 := lim.HashSubnet(netip.MustParseAddr("198.51.100.99"))
+	if len(sh1) != 32 || sh1 != sh2 {
+		t.Fatalf("expected matching 32-char hex /24 HashSubnet, got %q vs %q", sh1, sh2)
+	}
+
+	const totalIPs = 100_000
+	var state uint64 = 0x9e3779b97f4a7c15
+	start := time.Now()
+	for i := 0; i < totalIPs; i++ {
+		state ^= state << 13
+		state ^= state >> 7
+		state ^= state << 17
+		b := [4]byte{
+			byte(1 + (state & 0x7f)),
+			byte((state >> 8) & 0xff),
+			byte((state >> 16) & 0xff),
+			byte((state >> 24) & 0xff),
+		}
+		ip := netip.AddrFrom4(b)
+		lim.Evaluate("sk_ddos", ip, false, 60, 50000, 4)
+	}
+	elapsed := time.Since(start)
+
+	tracked := lim.trackedEntries()
+	if tracked == 0 || tracked > maxLimiterEntries {
+		t.Fatalf("expected tracked entries in (0, %d], got %d", maxLimiterEntries, tracked)
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("expected 100k DDoS Evaluate calls to complete quickly, took %v", elapsed)
+	}
+	t.Logf("100k unique IPs evaluated in %v, tracked entries capped at %d / %d", elapsed, tracked, maxLimiterEntries)
+}
+
+func BenchmarkLimiterEvaluateParallel(b *testing.B) {
+	lim := NewLimiter()
+	ips := make([]netip.Addr, 256)
+	for i := range ips {
+		ips[i] = netip.AddrFrom4([4]byte{198, 51, byte(i / 4), byte((i % 4) + 1)})
+	}
+	var seq atomic.Uint64
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			idx := seq.Add(1) & 255
+			lim.Evaluate("sk_bench", ips[idx], false, 1000000, 50000, 4)
+		}
+	})
 }

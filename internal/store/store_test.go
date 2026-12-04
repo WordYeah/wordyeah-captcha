@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"path/filepath"
 	"strconv"
@@ -447,4 +448,286 @@ func BenchmarkFileStoreConsume(b *testing.B) {
 			}
 		}
 	})
+}
+
+type mockRedisServer struct {
+	ln          net.Listener
+	accepts     atomic.Int64
+	authCalls   atomic.Int64
+	selectCalls atomic.Int64
+	setCalls    atomic.Int64
+
+	mu    sync.Mutex
+	keys  map[string]bool
+	conns map[net.Conn]struct{}
+}
+
+func startMockRedisServer(tb testing.TB) *mockRedisServer {
+	tb.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		tb.Fatalf("listen mock redis: %v", err)
+	}
+	s := &mockRedisServer{
+		ln:    ln,
+		keys:  make(map[string]bool),
+		conns: make(map[net.Conn]struct{}),
+	}
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			s.accepts.Add(1)
+			s.mu.Lock()
+			s.conns[conn] = struct{}{}
+			s.mu.Unlock()
+			go s.serveConn(conn)
+		}
+	}()
+	tb.Cleanup(func() {
+		_ = ln.Close()
+		s.closeAllConns()
+	})
+	return s
+}
+
+func (s *mockRedisServer) Addr() string {
+	return s.ln.Addr().String()
+}
+
+func (s *mockRedisServer) closeAllConns() {
+	s.mu.Lock()
+	conns := make([]net.Conn, 0, len(s.conns))
+	for c := range s.conns {
+		conns = append(conns, c)
+	}
+	s.conns = make(map[net.Conn]struct{})
+	s.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+}
+
+func (s *mockRedisServer) serveConn(conn net.Conn) {
+	defer func() {
+		s.mu.Lock()
+		delete(s.conns, conn)
+		s.mu.Unlock()
+		_ = conn.Close()
+	}()
+	r := bufio.NewReaderSize(conn, 4096)
+	for {
+		args, err := readMockRESPArrayFull(r)
+		if err != nil {
+			return
+		}
+		if len(args) == 0 {
+			continue
+		}
+		cmd := strings.ToUpper(args[0])
+		switch cmd {
+		case "AUTH":
+			s.authCalls.Add(1)
+			_, _ = conn.Write([]byte("+OK\r\n"))
+		case "SELECT":
+			s.selectCalls.Add(1)
+			_, _ = conn.Write([]byte("+OK\r\n"))
+		case "PING":
+			_, _ = conn.Write([]byte("+PONG\r\n"))
+		case "SET":
+			s.setCalls.Add(1)
+			if len(args) < 3 {
+				_, _ = conn.Write([]byte("-ERR wrong args\r\n"))
+				continue
+			}
+			s.mu.Lock()
+			_, exists := s.keys[args[1]]
+			if !exists {
+				s.keys[args[1]] = true
+			}
+			s.mu.Unlock()
+			if exists {
+				_, _ = conn.Write([]byte("$-1\r\n"))
+			} else {
+				_, _ = conn.Write([]byte("+OK\r\n"))
+			}
+		default:
+			_, _ = fmt.Fprintf(conn, "-ERR unknown cmd %s\r\n", cmd)
+		}
+	}
+}
+
+func readMockRESPArrayFull(r *bufio.Reader) ([]string, error) {
+	line, err := r.ReadString('\n')
+	if err != nil {
+		return nil, err
+	}
+	line = strings.TrimSpace(line)
+	if !strings.HasPrefix(line, "*") {
+		return nil, fmt.Errorf("bad prefix: %q", line)
+	}
+	n, err := strconv.Atoi(line[1:])
+	if err != nil {
+		return nil, err
+	}
+	args := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		lenLine, err := r.ReadString('\n')
+		if err != nil {
+			return nil, err
+		}
+		l, err := strconv.Atoi(strings.TrimSpace(lenLine)[1:])
+		if err != nil {
+			return nil, err
+		}
+		buf := make([]byte, l+2)
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return nil, err
+		}
+		args = append(args, string(buf[:l]))
+	}
+	return args, nil
+}
+
+func TestRedisStorePoolReuseAndL1Replay(t *testing.T) {
+	srv := startMockRedisServer(t)
+
+	rs, err := NewRedisStore(srv.Addr(), "testpass", 2, 2*time.Second)
+	if err != nil {
+		t.Fatalf("NewRedisStore: %v", err)
+	}
+	defer rs.Close()
+
+	ctx := context.Background()
+	for i := 0; i < 100; i++ {
+		key := fmt.Sprintf("pool-key-%d", i)
+		ok, err := rs.Consume(ctx, key, 60*time.Second)
+		if err != nil || !ok {
+			t.Fatalf("Consume %s: ok=%v err=%v", key, ok, err)
+		}
+	}
+
+	if got := srv.accepts.Load(); got != 1 {
+		t.Fatalf("expected 1 pooled TCP connection for 100 Consume calls, got %d accepts", got)
+	}
+	if got := srv.authCalls.Load(); got != 1 {
+		t.Fatalf("expected AUTH once per pooled connection, got %d", got)
+	}
+	if got := srv.selectCalls.Load(); got != 1 {
+		t.Fatalf("expected SELECT once per pooled connection, got %d", got)
+	}
+	if got := srv.setCalls.Load(); got != 100 {
+		t.Fatalf("expected 100 Redis SET calls, got %d", got)
+	}
+
+	// Repeated replay of an already-consumed key must hit L1 with 0 Redis round-trips.
+	for i := 0; i < 10; i++ {
+		ok, err := rs.Consume(ctx, "pool-key-0", 60*time.Second)
+		if err != nil || ok {
+			t.Fatalf("L1 replay %d expected (false, nil), got (%v, %v)", i, ok, err)
+		}
+	}
+	if got := srv.setCalls.Load(); got != 100 {
+		t.Fatalf("expected 0 extra Redis SET calls on L1 replay hit, got %d total", got)
+	}
+
+	// Key already consumed by another node: 1st call hits Redis and caches in L1,
+	// 2nd call hits L1 directly with 0 Redis round-trips.
+	srv.mu.Lock()
+	srv.keys["wordyeah:replay:other-node"] = true
+	srv.mu.Unlock()
+
+	ok, err := rs.Consume(ctx, "other-node", 60*time.Second)
+	if err != nil || ok {
+		t.Fatalf("cross-node first consume expected (false, nil), got (%v, %v)", ok, err)
+	}
+	if got := srv.setCalls.Load(); got != 101 {
+		t.Fatalf("expected 101 SET calls after cross-node miss, got %d", got)
+	}
+	ok, err = rs.Consume(ctx, "other-node", 60*time.Second)
+	if err != nil || ok {
+		t.Fatalf("cross-node second consume expected (false, nil), got (%v, %v)", ok, err)
+	}
+	if got := srv.setCalls.Load(); got != 101 {
+		t.Fatalf("expected L1 to block second cross-node replay without Redis call, got %d", got)
+	}
+}
+
+func TestRedisStoreRedialOnBrokenIdleConn(t *testing.T) {
+	srv := startMockRedisServer(t)
+
+	rs, err := NewRedisStore(srv.Addr(), "testpass", 1, 2*time.Second)
+	if err != nil {
+		t.Fatalf("NewRedisStore: %v", err)
+	}
+	defer rs.Close()
+
+	if got := srv.accepts.Load(); got != 1 {
+		t.Fatalf("expected 1 initial accept, got %d", got)
+	}
+
+	// Drop all server-side sockets so the pooled idle connection is broken.
+	srv.closeAllConns()
+	time.Sleep(15 * time.Millisecond)
+
+	ok, err := rs.Consume(context.Background(), "after-drop", 60*time.Second)
+	if err != nil || !ok {
+		t.Fatalf("expected transparent redial and (true, nil), got (%v, %v)", ok, err)
+	}
+	if got := srv.accepts.Load(); got != 2 {
+		t.Fatalf("expected 2 accepts after redial, got %d", got)
+	}
+}
+
+func BenchmarkRedisStorePoolConsume(b *testing.B) {
+	srv := startMockRedisServer(b)
+	rs, err := NewRedisStore(srv.Addr(), "testpass", 1, 2*time.Second)
+	if err != nil {
+		b.Fatalf("NewRedisStore: %v", err)
+	}
+	defer rs.Close()
+
+	var seq atomic.Uint64
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			key := "bench-" + strconv.FormatUint(seq.Add(1), 10)
+			if _, err := rs.Consume(ctx, key, 5*time.Minute); err != nil {
+				b.Errorf("Consume: %v", err)
+			}
+		}
+	})
+}
+
+func BenchmarkRedisStoreL1ReplayHit(b *testing.B) {
+	srv := startMockRedisServer(b)
+	rs, err := NewRedisStore(srv.Addr(), "testpass", 1, 2*time.Second)
+	if err != nil {
+		b.Fatalf("NewRedisStore: %v", err)
+	}
+	defer rs.Close()
+
+	ctx := context.Background()
+	if ok, err := rs.Consume(ctx, "hot-replay-key", 5*time.Minute); err != nil || !ok {
+		b.Fatalf("seed Consume: ok=%v err=%v", ok, err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			ok, err := rs.Consume(ctx, "hot-replay-key", 5*time.Minute)
+			if err != nil || ok {
+				b.Errorf("expected L1 replay hit (false, nil), got (%v, %v)", ok, err)
+			}
+		}
+	})
+	b.StopTimer()
+	if got := srv.setCalls.Load(); got != 1 {
+		b.Fatalf("expected exactly 1 Redis SET call during L1 benchmark, got %d", got)
+	}
 }
