@@ -74,11 +74,16 @@ func (s *Server) recordIssuedSitekey(challengeID, sitekey string, expiresAt int6
 	if s.issuedSitekeys == nil {
 		s.issuedSitekeys = make(map[string]issuedSitekeyEntry)
 	}
-	if len(s.issuedSitekeys) > 4096 {
+	if len(s.issuedSitekeys) >= 8192 {
 		nowUnix := now.Unix()
+		removed := 0
 		for k, v := range s.issuedSitekeys {
-			if v.expiresAt > 0 && v.expiresAt < nowUnix {
+			if (v.expiresAt > 0 && v.expiresAt < nowUnix) || removed < 64 {
 				delete(s.issuedSitekeys, k)
+				removed++
+				if removed >= 128 {
+					break
+				}
 			}
 		}
 	}

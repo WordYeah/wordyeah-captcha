@@ -352,7 +352,9 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "unsupported_provider")
 		return
 	}
-	s.recordIssuedSitekey(issued.ChallengeID, sk.Sitekey, issued.ExpiresAt, now)
+	if issued.Provider == wycrypto.ProviderCap {
+		s.recordIssuedSitekey(issued.ChallengeID, sk.Sitekey, issued.ExpiresAt, now)
+	}
 
 	s.metrics.IncIssued()
 	s.metrics.IncIssueRiskTier(string(riskTier))
