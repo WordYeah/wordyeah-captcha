@@ -120,7 +120,10 @@ func parseYAMLConfig(src string, cfg *Config) error {
 		}
 
 		// Sitekey list item start: "  - sitekey: ..." or "  -"
-		if strings.HasPrefix(trimmed, "-") && subList == "" {
+		// Check sitekey-level indent (<= 2) BEFORE nested subList items so a second
+		// sitekey following allowed_origins is never swallowed into AllowedOrigins.
+		if strings.HasPrefix(trimmed, "-") && (subList == "" || indent <= 2) {
+			subList = ""
 			flushSK()
 			currentSK = &SitekeyConfig{}
 			rest := strings.TrimSpace(trimmed[1:])
@@ -138,20 +141,6 @@ func parseYAMLConfig(src string, cfg *Config) error {
 				return fmt.Errorf("yaml line %d: list item without sitekey", lineNo+1)
 			}
 			currentSK.AllowedOrigins = append(currentSK.AllowedOrigins, unquoteYAML(strings.TrimSpace(trimmed[2:])))
-			continue
-		}
-
-		// If another "- " appears at sitekey level, close subList and start next sitekey.
-		if strings.HasPrefix(trimmed, "- ") && indent <= 2 {
-			subList = ""
-			flushSK()
-			currentSK = &SitekeyConfig{}
-			rest := strings.TrimSpace(trimmed[2:])
-			if rest != "" {
-				if err := applySitekeyKV(currentSK, rest, &subList, lineNo+1); err != nil {
-					return err
-				}
-			}
 			continue
 		}
 

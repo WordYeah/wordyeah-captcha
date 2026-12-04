@@ -139,3 +139,34 @@ func TestExtractClientIPTrustedProxies(t *testing.T) {
 		t.Fatalf("trusted peer did not use X-Real-IP: got %v", got)
 	}
 }
+
+func TestParseYAMLMultipleSitekeysAfterAllowedOrigins(t *testing.T) {
+	yamlSrc := `
+bind: "127.0.0.1:16197"
+hmac_secret: "test_secret_32_bytes_long_value!"
+sitekeys:
+  - sitekey: "wy_pk_first"
+    secret: "wy_sk_first"
+    provider: "altcha-sha256-v1"
+    allowed_origins:
+      - "https://first.example.com"
+  - sitekey: "wy_pk_second"
+    secret: "wy_sk_second"
+    provider: "wordyeah-pow-v2"
+    allowed_origins:
+      - "https://second.example.com"
+`
+	var cfg Config
+	if err := parseYAMLConfig(yamlSrc, &cfg); err != nil {
+		t.Fatalf("parseYAMLConfig failed: %v", err)
+	}
+	if len(cfg.Sitekeys) != 2 {
+		t.Fatalf("expected 2 sitekeys, got %d: %+v", len(cfg.Sitekeys), cfg.Sitekeys)
+	}
+	if cfg.Sitekeys[0].Sitekey != "wy_pk_first" || cfg.Sitekeys[0].Provider != "altcha-sha256-v1" || len(cfg.Sitekeys[0].AllowedOrigins) != 1 {
+		t.Fatalf("unexpected first sitekey: %+v", cfg.Sitekeys[0])
+	}
+	if cfg.Sitekeys[1].Sitekey != "wy_pk_second" || cfg.Sitekeys[1].Provider != "wordyeah-pow-v2" || len(cfg.Sitekeys[1].AllowedOrigins) != 1 {
+		t.Fatalf("unexpected second sitekey: %+v", cfg.Sitekeys[1])
+	}
+}
