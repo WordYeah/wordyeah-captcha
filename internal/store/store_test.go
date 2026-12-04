@@ -3,6 +3,7 @@ package store
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"path/filepath"
@@ -183,4 +184,199 @@ func readMockRESPArray(r *bufio.Reader) ([]string, error) {
 		args = append(args, string(buf[:l]))
 	}
 	return args, nil
+}
+
+type stubReplayStore struct {
+	name         string
+	fail         atomic.Bool
+	consumeCalls atomic.Int32
+	pingCalls    atomic.Int32
+	mu           sync.Mutex
+	seen         map[string]bool
+}
+
+func newStubReplayStore(name string) *stubReplayStore {
+	return &stubReplayStore{
+		name: name,
+		seen: make(map[string]bool),
+	}
+}
+
+func (s *stubReplayStore) Consume(_ context.Context, key string, _ time.Duration) (bool, error) {
+	s.consumeCalls.Add(1)
+	if s.fail.Load() {
+		return false, errors.New("primary backend unavailable")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.seen[key] {
+		return false, nil
+	}
+	s.seen[key] = true
+	return true, nil
+}
+
+func (s *stubReplayStore) Ping(_ context.Context) error {
+	s.pingCalls.Add(1)
+	if s.fail.Load() {
+		return errors.New("primary ping failed")
+	}
+	return nil
+}
+
+func (s *stubReplayStore) Name() string { return s.name }
+func (s *stubReplayStore) Close() error { return nil }
+
+func TestResilientStoreHealthyPassThrough(t *testing.T) {
+	primary := newStubReplayStore("redis")
+	fallback := NewMemoryStore(time.Minute)
+	defer fallback.Close()
+
+	rs := NewResilientStore(primary, fallback, 30*time.Second)
+	defer rs.Close()
+
+	if got := rs.Name(); got != "redis" {
+		t.Fatalf("expected healthy Name()=redis, got %q", got)
+	}
+
+	ok, err := rs.Consume(context.Background(), "k-healthy", time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("expected primary consume (true, nil), got (%v, %v)", ok, err)
+	}
+	ok, err = rs.Consume(context.Background(), "k-healthy", time.Minute)
+	if err != nil || ok {
+		t.Fatalf("expected primary replay (false, nil), got (%v, %v)", ok, err)
+	}
+	if primary.consumeCalls.Load() != 2 {
+		t.Fatalf("expected 2 primary calls, got %d", primary.consumeCalls.Load())
+	}
+	if err := rs.Ping(context.Background()); err != nil {
+		t.Fatalf("expected healthy Ping nil, got %v", err)
+	}
+}
+
+func TestResilientStoreFailoverCircuitOpenAndHalfOpenRecovery(t *testing.T) {
+	primary := newStubReplayStore("redis")
+	fallback := NewMemoryStore(time.Minute)
+	defer fallback.Close()
+
+	now := time.Unix(1800000000, 0).UTC()
+	var nowMu sync.Mutex
+	rs := NewResilientStore(primary, fallback, 30*time.Second)
+	rs.nowFunc = func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	defer rs.Close()
+
+	// 1. Primary fails -> trips breaker and consumes directly on fallback.
+	primary.fail.Store(true)
+	ok, err := rs.Consume(context.Background(), "k-failover", time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("expected fallback first consume (true, nil), got (%v, %v)", ok, err)
+	}
+	if got := rs.Name(); got != "redis+fallback(memory)" {
+		t.Fatalf("expected degraded Name()=redis+fallback(memory), got %q", got)
+	}
+	if primary.consumeCalls.Load() != 1 {
+		t.Fatalf("expected 1 primary call on initial failure, got %d", primary.consumeCalls.Load())
+	}
+
+	// 2. While circuit is open, replay is still blocked on fallback and primary is skipped.
+	ok, err = rs.Consume(context.Background(), "k-failover", time.Minute)
+	if err != nil || ok {
+		t.Fatalf("expected fallback replay to be rejected (false, nil), got (%v, %v)", ok, err)
+	}
+	ok, err = rs.Consume(context.Background(), "k-while-open", time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("expected new key while open to succeed on fallback, got (%v, %v)", ok, err)
+	}
+	if primary.consumeCalls.Load() != 1 {
+		t.Fatalf("expected circuit open to skip primary (calls still 1), got %d", primary.consumeCalls.Load())
+	}
+	if err := rs.Ping(context.Background()); err != nil {
+		t.Fatalf("expected degraded Ping to succeed via fallback, got %v", err)
+	}
+
+	// 3. Advance past cooldown while primary is STILL failing -> half-open probe fails and re-opens breaker.
+	nowMu.Lock()
+	now = now.Add(31 * time.Second)
+	nowMu.Unlock()
+
+	ok, err = rs.Consume(context.Background(), "k-probe-fail", time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("expected fallback consume after failed probe, got (%v, %v)", ok, err)
+	}
+	if primary.consumeCalls.Load() != 2 {
+		t.Fatalf("expected 2 primary calls after half-open probe, got %d", primary.consumeCalls.Load())
+	}
+	if got := rs.Name(); got != "redis+fallback(memory)" {
+		t.Fatalf("expected still degraded Name(), got %q", got)
+	}
+
+	// Verify primary is skipped again during the new cooldown window.
+	ok, err = rs.Consume(context.Background(), "k-skip-again", time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("expected fallback consume during second cooldown, got (%v, %v)", ok, err)
+	}
+	if primary.consumeCalls.Load() != 2 {
+		t.Fatalf("expected primary still skipped during second cooldown, got %d", primary.consumeCalls.Load())
+	}
+
+	// 4. Primary recovers and cooldown elapses -> half-open probe succeeds and closes breaker.
+	primary.fail.Store(false)
+	nowMu.Lock()
+	now = now.Add(31 * time.Second)
+	nowMu.Unlock()
+
+	ok, err = rs.Consume(context.Background(), "k-recovered", time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("expected primary consume on recovery (true, nil), got (%v, %v)", ok, err)
+	}
+	if primary.consumeCalls.Load() != 3 {
+		t.Fatalf("expected 3 primary calls after recovery probe, got %d", primary.consumeCalls.Load())
+	}
+	if got := rs.Name(); got != "redis" {
+		t.Fatalf("expected recovered Name()=redis, got %q", got)
+	}
+
+	// Subsequent calls go straight to primary again.
+	ok, err = rs.Consume(context.Background(), "k-recovered", time.Minute)
+	if err != nil || ok {
+		t.Fatalf("expected primary replay rejection after recovery, got (%v, %v)", ok, err)
+	}
+	if primary.consumeCalls.Load() != 4 {
+		t.Fatalf("expected 4 primary calls, got %d", primary.consumeCalls.Load())
+	}
+}
+
+func TestResilientStoreConcurrentFlappingRace(t *testing.T) {
+	primary := newStubReplayStore("redis")
+	fallback := NewMemoryStore(time.Minute)
+	defer fallback.Close()
+
+	rs := NewResilientStore(primary, fallback, 5*time.Millisecond)
+	defer rs.Close()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 25; j++ {
+				if (id+j)%3 == 0 {
+					primary.fail.Store(true)
+				} else {
+					primary.fail.Store(false)
+				}
+				key := fmt.Sprintf("race-key-%d-%d", id, j)
+				if _, err := rs.Consume(context.Background(), key, time.Minute); err != nil {
+					t.Errorf("unexpected Consume error: %v", err)
+				}
+				_ = rs.Name()
+			}
+		}(i)
+	}
+	wg.Wait()
 }

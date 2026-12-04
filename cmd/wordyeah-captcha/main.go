@@ -143,13 +143,26 @@ func main() {
 }
 
 func initStore(cfg *config.Config) (store.ReplayStore, error) {
+	buildFallback := func() (store.ReplayStore, error) {
+		if strings.TrimSpace(cfg.StorePath) != "" {
+			return store.NewFileStore(cfg.StorePath, 2*time.Minute)
+		}
+		return store.NewMemoryStore(time.Minute), nil
+	}
+
 	if strings.TrimSpace(cfg.RedisAddr) != "" {
-		return store.NewRedisStore(cfg.RedisAddr, cfg.RedisPassword, cfg.RedisDB, 3*time.Second)
+		fallback, err := buildFallback()
+		if err != nil {
+			return nil, fmt.Errorf("init fallback store: %w", err)
+		}
+		redisStore, err := store.NewRedisStore(cfg.RedisAddr, cfg.RedisPassword, cfg.RedisDB, 3*time.Second)
+		if err != nil {
+			log.Printf("WARNING: wordyeah-captcha: redis store unavailable at startup (%v); starting with %s fallback", err, fallback.Name())
+			return fallback, nil
+		}
+		return store.NewResilientStore(redisStore, fallback, 30*time.Second), nil
 	}
-	if strings.TrimSpace(cfg.StorePath) != "" {
-		return store.NewFileStore(cfg.StorePath, 2*time.Minute)
-	}
-	return store.NewMemoryStore(time.Minute), nil
+	return buildFallback()
 }
 
 func runHealthcheck(bind string) error {
