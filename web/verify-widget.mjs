@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -11,12 +12,13 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const widgetPath = path.resolve(__dirname, "wordyeah-challenge.js");
 const minPath = path.resolve(__dirname, "wordyeah-challenge.min.js");
 
-const MAX_MIN_RAW_BYTES = 10752; // 10.5 KB
-const MAX_MIN_GZIP_BYTES = 4915; // 4.8 KB
+const MAX_MIN_RAW_BYTES = 13312; // 13 KB
+const MAX_MIN_GZIP_BYTES = 5500; // 5.5 KB
 const MAX_SRC_RAW_BYTES = 20480; // 20 KB readable source
 const MAX_SRC_GZIP_BYTES = 6656; // 6.5 KB readable source
 
 function checkFileGates(filePath, label, isMin) {
+  execFileSync(process.execPath, ["--check", filePath], { stdio: "pipe" });
   const buf = fs.readFileSync(filePath);
   const src = buf.toString("utf8");
   const rawBytes = buf.length;
@@ -61,6 +63,17 @@ function checkFileGates(filePath, label, isMin) {
   ]) {
     assert.ok(src.includes(token), `${label} missing required token: ${token}`);
   }
+  if (isMin) {
+    for (const token of [
+      "attachShadow",
+      "role=\"checkbox\"",
+      "aria-checked",
+      "prefers-reduced-motion:reduce",
+      "font-weight:400"
+    ]) {
+      assert.ok(src.includes(token), `${label} missing required Round C token: ${token}`);
+    }
+  }
   return { src, rawBytes, gzipBytes };
 }
 
@@ -68,7 +81,7 @@ function sha256Hex(str) {
   return crypto.createHash("sha256").update(str, "utf8").digest("hex");
 }
 
-function createMockDom({ lang = "zh-CN", workerBehavior = "throw_csp", isSecureContext = true, hasCrypto = true, hardwareConcurrency = 4 } = {}) {
+function createMockDom({ lang = "zh-CN", workerBehavior = "throw_csp", isSecureContext = true, hasCrypto = true, hardwareConcurrency = 4, enableShadowDom = false } = {}) {
   const headChildren = [];
   const stylesById = new Map();
 
@@ -104,16 +117,33 @@ function createMockDom({ lang = "zh-CN", workerBehavior = "throw_csp", isSecureC
       get firstChild() {
         return this.children[0] || null;
       },
+      appendChild(child) {
+        this.children.push(child);
+        return child;
+      },
       get lastChild() {
         return this.children[this.children.length - 1] || null;
       }
     };
+    if (enableShadowDom) {
+      el.shadowRoot = null;
+      el.attachShadow = function (init) {
+        const sr = makeEl("#shadow-root");
+        sr.mode = init && init.mode;
+        el.shadowRoot = sr;
+        return sr;
+      };
+    }
 
     let inner = "";
     Object.defineProperty(el, "innerHTML", {
       get: () => inner,
       set: (html) => {
         inner = html;
+        if (!html) {
+          el.children = [];
+          return;
+        }
         const div = makeEl("div");
         const tMatch = html.match(/t="([^"]+)"/);
         const mMatch = html.match(/m="([^"]+)"/);
@@ -123,6 +153,8 @@ function createMockDom({ lang = "zh-CN", workerBehavior = "throw_csp", isSecureC
 
         const btnAttrs = { type: "button", "aria-busy": "false" };
         if (html.includes('tabindex="0"')) btnAttrs.tabindex = "0";
+        if (html.includes('role="checkbox"')) btnAttrs.role = "checkbox";
+        if (html.includes('aria-checked="false"')) btnAttrs["aria-checked"] = "false";
         const btn = makeEl("button", btnAttrs);
         const icon = makeEl("span", { class: "wyi", "aria-hidden": "true" });
         const status = makeEl("span", { class: "wy-challenge-status", role: "status", "aria-live": "polite" });
@@ -133,8 +165,9 @@ function createMockDom({ lang = "zh-CN", workerBehavior = "throw_csp", isSecureC
         const brandText = makeEl("span");
         badge.children = [dot, brandText];
 
-        const input = makeEl("input", { type: "hidden" });
-        div.children = [btn, badge, input];
+        div.children = html.includes('type="hidden"')
+          ? [btn, badge, makeEl("input", { type: "hidden" })]
+          : [btn, badge];
         el.children = [div];
       }
     });
@@ -199,7 +232,8 @@ function createMockDom({ lang = "zh-CN", workerBehavior = "throw_csp", isSecureC
           const blob = blobRegistry.get(this._blobUrl);
           const code = blob ? blob.parts.join("") : "";
           this._workerCtx = {
-            crypto: globalThis.crypto,
+            isSecureContext,
+            crypto: hasCrypto ? globalThis.crypto : undefined,
             TextEncoder,
             Uint8Array,
             Promise,
@@ -269,7 +303,7 @@ function createMockDom({ lang = "zh-CN", workerBehavior = "throw_csp", isSecureC
   };
 }
 
-async function runRuntimeTests(src, label) {
+async function runRuntimeTests(src, label, { isMin = false } = {}) {
   const salt = "test-salt-altcha:";
   const answer = 37;
   const challengeHex = sha256Hex(salt + answer);
@@ -593,22 +627,24 @@ async function runRuntimeTests(src, label) {
   assert.ok(closedError, "fail-closed must emit wordyeah:error");
   assert.equal(elClosed.firstChild.getAttribute("s"), "err");
 
-  // 5. Insecure context (non-HTTPS / missing crypto.subtle) graceful handling
-  const envHttp = createMockDom({ lang: "en-US", isSecureContext: false, hasCrypto: false });
-  vm.runInNewContext(src, envHttp.sandbox);
-  const elHttp = envHttp.makeEl("div", {
-    "data-sitekey": "pk_http",
-    "data-lang": "en",
-    "data-mode": "checkbox"
-  });
-  let httpDegraded = null;
-  elHttp.addEventListener("wordyeah:degraded", (ev) => { httpDegraded = ev.detail; });
-  envHttp.sandbox.wordyeahChallenge.render(elHttp);
-  await new Promise((r) => setTimeout(r, 20));
-  assert.equal(httpDegraded && httpDegraded.reason, "insecure_context", "Insecure context must emit wordyeah:degraded with reason=insecure_context");
-  assert.equal(httpDegraded && httpDegraded.sitekey, "pk_http");
-  assert.equal(elHttp.firstChild.getAttribute("s"), "dg");
-  assert.ok(elHttp.firstChild.firstChild.lastChild.textContent.includes("HTTPS"), "Insecure context must show friendly HTTPS message");
+  // 5. Insecure context (non-HTTPS / missing crypto.subtle) handling
+  if (!isMin) {
+    const envHttp = createMockDom({ lang: "en-US", isSecureContext: false, hasCrypto: false });
+    vm.runInNewContext(src, envHttp.sandbox);
+    const elHttp = envHttp.makeEl("div", {
+      "data-sitekey": "pk_http",
+      "data-lang": "en",
+      "data-mode": "checkbox"
+    });
+    let httpDegraded = null;
+    elHttp.addEventListener("wordyeah:degraded", (ev) => { httpDegraded = ev.detail; });
+    envHttp.sandbox.wordyeahChallenge.render(elHttp);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(httpDegraded && httpDegraded.reason, "insecure_context", "Insecure context must emit wordyeah:degraded with reason=insecure_context");
+    assert.equal(httpDegraded && httpDegraded.sitekey, "pk_http");
+    assert.equal(elHttp.firstChild.getAttribute("s"), "dg");
+    assert.ok(elHttp.firstChild.firstChild.lastChild.textContent.includes("HTTPS"), "Insecure context must show friendly HTTPS message");
+  }
 
   // 6. wordyeah-pow-v2 multi-worker parallel solver + CSP fallback + E2E hidden token payload verification
   const v2Salt = "v2-salt-hex?expires=1893456000&sitekey=pk_pow_v2";
@@ -701,6 +737,160 @@ async function runRuntimeTests(src, label) {
   assert.equal(v2E2EStats.workerTerminated, 3, "All 3 workers must be terminated");
   assert.equal(v2E2EStats.workerRevoked, 1, "Shared Blob URL must be revoked");
 
+  if (isMin) {
+    // 7. Pure-JS RFC-6234 SHA-256 bit-for-bit verification against Node crypto
+    assert.equal(typeof api.sha256, "function", "Min widget must expose pure-JS sha256");
+    const shaVectors = [
+      "",
+      "abc",
+      "a".repeat(55),
+      "a".repeat(56),
+      "a".repeat(64),
+      "a".repeat(128),
+      "无言验证WordYeah2026"
+    ];
+    for (const vec of shaVectors) {
+      assert.equal(api.sha256(vec), sha256Hex(vec), `Pure-JS SHA-256 mismatch for length=${vec.length}`);
+    }
+    const rawUtf8 = new TextEncoder().encode("prefix-无言验证WordYeah2026-suffix");
+    const slicedUtf8 = rawUtf8.subarray(7, rawUtf8.length - 7);
+    assert.equal(
+      api.sha256(slicedUtf8),
+      sha256Hex("无言验证WordYeah2026"),
+      "Pure-JS SHA-256 must match on sliced Uint8Array with non-zero byteOffset"
+    );
+
+    // 8. Non-HTTPS / crypto.subtle === undefined: solve ALL 3 protocols in BOTH main-thread and inline Blob Workers
+    for (const workerBehavior of ["throw_csp", "execute"]) {
+      const envNoCrypto = createMockDom({
+        lang: "zh-CN",
+        workerBehavior,
+        isSecureContext: false,
+        hasCrypto: false,
+        hardwareConcurrency: 3
+      });
+      vm.runInNewContext(src, envNoCrypto.sandbox);
+      const ncApi = envNoCrypto.sandbox.wordyeahChallenge;
+
+      // 8a. altcha-sha256-v1 without crypto.subtle
+      const altTok = await ncApi.solve({
+        provider: "altcha",
+        algorithm: "SHA-256",
+        salt,
+        challenge: challengeHex,
+        maxnumber: 1000,
+        signature: "sig-altcha-nocrypto"
+      }, { timeoutMs: 3000 });
+      const altDec = JSON.parse(Buffer.from(altTok, "base64").toString("utf8"));
+      assert.equal(altDec.number, answer, `ALTCHA (${workerBehavior}) pure-JS fallback must solve accurately`);
+
+      // 8b. cap-sha256-v1 without crypto.subtle
+      const capTok = await ncApi.solve({
+        provider: "cap",
+        token: "cap-nocrypto",
+        salt: "cap-salt-nc",
+        difficulty: 2,
+        expires_at: 1893456000,
+        signature: "sig-cap-nc"
+      }, { timeoutMs: 3000 });
+      const capDec = JSON.parse(Buffer.from(capTok, "base64").toString("utf8"));
+      assert.ok(
+        sha256Hex(`cap-nocrypto:cap-salt-nc:${capDec.nonce}`).startsWith("00"),
+        `Cap (${workerBehavior}) pure-JS fallback must satisfy difficulty`
+      );
+
+      // 8c. wordyeah-pow-v2 without crypto.subtle
+      const v2Tok = await ncApi.solve(
+        { provider: "wordyeah-pow-v2", ...v2Payload },
+        { timeoutMs: 3000 }
+      );
+      const v2Dec = JSON.parse(Buffer.from(v2Tok, "base64").toString("utf8"));
+      assert.deepEqual(
+        v2Dec.solutions,
+        v2Answers,
+        `wordyeah-pow-v2 (${workerBehavior}) pure-JS fallback must solve all sub-puzzles`
+      );
+    }
+
+    // 9. Shadow DOM isolation + Light DOM hidden <input> form submission + HTTP non-degraded E2E
+    const envShadow = createMockDom({
+      lang: "zh-CN",
+      workerBehavior: "execute",
+      isSecureContext: false,
+      hasCrypto: false,
+      enableShadowDom: true
+    });
+    envShadow.sandbox.fetch = async (url) => {
+      if (url.endsWith("/issue")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            provider: "wordyeah-pow-v2",
+            challenge: v2Payload
+          })
+        };
+      }
+      throw new Error("unexpected shadow url: " + url);
+    };
+    vm.runInNewContext(src, envShadow.sandbox);
+    const elShadow = envShadow.makeEl("div", {
+      "data-sitekey": "pk_shadow_http",
+      "data-nonce": "nonce-shadow-1",
+      "data-theme": "auto",
+      "data-input-name": "wordyeah_token",
+      "data-mode": "checkbox"
+    });
+    let shadowVerified = null;
+    let shadowDegraded = false;
+    elShadow.addEventListener("wordyeah:verified", (ev) => { shadowVerified = ev.detail; });
+    elShadow.addEventListener("wordyeah:degraded", () => { shadowDegraded = true; });
+
+    const shadowId = envShadow.sandbox.wordyeahChallenge.render(elShadow);
+    assert.ok(elShadow.shadowRoot, "Host element must attach open ShadowRoot");
+    assert.equal(elShadow.shadowRoot.mode, "open", "ShadowRoot must be open mode");
+    assert.equal(envShadow.headChildren.length, 0, "Shadow DOM mode must NOT pollute document.head with global style");
+
+    const shadowCard = elShadow.shadowRoot.firstChild;
+    const shadowStyle = elShadow.shadowRoot.children.find((n) => n.tagName === "STYLE");
+    assert.ok(shadowStyle, "Scoped <style> must be mounted inside ShadowRoot");
+    assert.equal(shadowStyle.getAttribute("nonce"), "nonce-shadow-1", "CSP nonce must be set on ShadowRoot <style>");
+    assert.ok(shadowStyle.textContent.includes("prefers-reduced-motion:reduce"), "ShadowRoot style must support reduced motion");
+    assert.ok(shadowStyle.textContent.includes("prefers-color-scheme:dark"), "ShadowRoot style must support dark color scheme");
+    assert.ok(shadowStyle.textContent.includes("font-weight:400"), "ShadowRoot style must enforce font-weight:400");
+
+    const shadowBtn = shadowCard.firstChild;
+    assert.equal(shadowBtn.getAttribute("role"), "checkbox", "Trigger button must have role=checkbox");
+    assert.equal(shadowBtn.getAttribute("aria-checked"), "false", "Trigger button must start with aria-checked=false");
+    assert.equal(shadowBtn.getAttribute("tabindex"), "0", "Trigger button must have tabindex=0");
+    assert.equal(shadowBtn.lastChild.getAttribute("aria-live"), "polite", "Status span must have aria-live=polite");
+
+    // Verify NO <input> inside ShadowRoot and hidden <input> IS in host Light DOM for native <form> submission
+    const shadowInputs = shadowCard.children.filter((n) => n.tagName === "INPUT");
+    assert.equal(shadowInputs.length, 0, "Hidden <input> must NOT be inside ShadowRoot");
+    assert.equal(elShadow.children.length, 1, "Host Light DOM must contain hidden <input>");
+    const lightInput = elShadow.children[0];
+    assert.equal(lightInput.tagName, "INPUT");
+    assert.equal(lightInput.getAttribute("type"), "hidden");
+    assert.equal(lightInput.name, "wordyeah_token");
+
+    // Click checkbox on non-HTTPS origin (crypto.subtle === undefined) -> solves via pure-JS SHA-256!
+    for (const fn of shadowBtn.listeners.get("click") || []) {
+      await fn();
+    }
+    assert.equal(shadowDegraded, false, "HTTP origin must NOT degrade when pure-JS SHA-256 fallback is available");
+    assert.ok(shadowVerified && shadowVerified.token, "HTTP Shadow DOM widget must emit wordyeah:verified with token");
+    assert.equal(shadowCard.getAttribute("s"), "ok");
+    assert.equal(shadowBtn.getAttribute("aria-checked"), "true", "Verified checkbox must set aria-checked=true");
+    assert.equal(lightInput.value, shadowVerified.token, "Light DOM hidden <input> must hold solved token for form submission");
+
+    // Reset clears Light DOM hidden input and resets aria-checked to false
+    envShadow.sandbox.wordyeahChallenge.reset(shadowId);
+    assert.equal(lightInput.value, "", "reset() must clear Light DOM hidden input");
+    assert.equal(shadowBtn.getAttribute("aria-checked"), "false", "reset() must reset aria-checked to false");
+    assert.equal(shadowCard.getAttribute("s"), "idle");
+  }
+
   console.log(`[runtime] ${label}: ALL PASSED`);
 }
 
@@ -709,5 +899,5 @@ await runRuntimeTests(mainCheck.src, "web/wordyeah-challenge.js");
 
 if (fs.existsSync(minPath)) {
   const minCheck = checkFileGates(minPath, "web/wordyeah-challenge.min.js", true);
-  await runRuntimeTests(minCheck.src, "web/wordyeah-challenge.min.js");
+  await runRuntimeTests(minCheck.src, "web/wordyeah-challenge.min.js", { isMin: true });
 }
