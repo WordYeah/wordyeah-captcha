@@ -24,6 +24,7 @@ const maxBodyBytes = 32 * 1024
 type UsageRecorder interface {
 	RecordIssued(sitekey string, now time.Time)
 	RecordVerified(sitekey string, now time.Time)
+	RecordVerifiedWithSolveMs(sitekey string, now time.Time, solveMs int64)
 	RecordRejected(sitekey string, now time.Time)
 	RecordDegraded(sitekey string, now time.Time)
 	RecordRateLimited(sitekey string, now time.Time)

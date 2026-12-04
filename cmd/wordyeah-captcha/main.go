@@ -21,6 +21,8 @@ import (
 	"github.com/wordyeah/wordyeah-captcha/internal/store"
 )
 
+var version = "dev"
+
 func main() {
 	var (
 		configPath  string
@@ -88,6 +90,13 @@ func main() {
 		syncer.Start(bgCtx)
 
 		usageAgg = controlplane.NewUsageAggregator(cfg.ControlPlane)
+		usageAgg.SetNodeMeta(cfg.ControlPlane.Region, version)
+		usageAgg.SetRevisionProvider(func() int64 {
+			if st := syncer.State(); st != nil {
+				return st.Revision
+			}
+			return 0
+		})
 		srv.SetUsageRecorder(usageAgg)
 		usageAgg.Start(bgCtx)
 	}

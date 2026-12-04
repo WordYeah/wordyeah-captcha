@@ -17,6 +17,7 @@ type ControlPlaneConfig struct {
 	Token        string `json:"token,omitempty"`
 	HMACSecret   string `json:"hmac_secret,omitempty"`
 	NodeID       string `json:"node_id,omitempty"`
+	Region       string `json:"region,omitempty"`
 	SyncInterval string `json:"sync_interval,omitempty"`
 	CachePath    string `json:"cache_path,omitempty"`
 }
@@ -58,6 +59,9 @@ func applyControlPlaneEnv(cp *ControlPlaneConfig) {
 	if v := strings.TrimSpace(os.Getenv("WORDYEAH_CONTROL_PLANE_NODE_ID")); v != "" {
 		cp.NodeID = v
 	}
+	if v := strings.TrimSpace(os.Getenv("WORDYEAH_CONTROL_PLANE_REGION")); v != "" {
+		cp.Region = v
+	}
 	if v := strings.TrimSpace(os.Getenv("WORDYEAH_CONTROL_PLANE_SYNC_INTERVAL")); v != "" {
 		cp.SyncInterval = v
 	}
@@ -71,6 +75,7 @@ func (c *ControlPlaneConfig) finalize() error {
 	c.Token = strings.TrimSpace(c.Token)
 	c.HMACSecret = strings.TrimSpace(c.HMACSecret)
 	c.NodeID = strings.TrimSpace(c.NodeID)
+	c.Region = strings.TrimSpace(c.Region)
 	c.SyncInterval = strings.TrimSpace(c.SyncInterval)
 	c.CachePath = strings.TrimSpace(c.CachePath)
 	if !c.Enabled() {
