@@ -380,3 +380,71 @@ func TestResilientStoreConcurrentFlappingRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestFileStoreConcurrentReplayAndGracefulCloseRecovery(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "group_commit.journal")
+	fs1, err := NewFileStore(path, time.Hour)
+	if err != nil {
+		t.Fatalf("NewFileStore 1: %v", err)
+	}
+	const workers = 32
+	var wins atomic.Int32
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func(id int) {
+			defer wg.Done()
+			if ok, err := fs1.Consume(context.Background(), "race-key", 5*time.Minute); err != nil {
+				t.Errorf("Consume race: %v", err)
+			} else if ok {
+				wins.Add(1)
+			}
+			for j := 0; j < 10; j++ {
+				k := fmt.Sprintf("batch-%d-%d", id, j)
+				if ok, err := fs1.Consume(context.Background(), k, 5*time.Minute); err != nil || !ok {
+					t.Errorf("Consume %s: ok=%v err=%v", k, ok, err)
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	if wins.Load() != 1 {
+		t.Fatalf("expected 1 race winner, got %d", wins.Load())
+	}
+	if err := fs1.Close(); err != nil {
+		t.Fatalf("Close 1: %v", err)
+	}
+	fs2, err := NewFileStore(path, time.Hour)
+	if err != nil {
+		t.Fatalf("NewFileStore 2: %v", err)
+	}
+	defer fs2.Close()
+	if ok, err := fs2.Consume(context.Background(), "race-key", 5*time.Minute); err != nil || ok {
+		t.Fatalf("expected race-key replay rejected after restart, got ok=%v err=%v", ok, err)
+	}
+	for i := 0; i < workers; i++ {
+		for j := 0; j < 10; j++ {
+			if ok, err := fs2.Consume(context.Background(), fmt.Sprintf("batch-%d-%d", i, j), 5*time.Minute); err != nil || ok {
+				t.Fatalf("expected batch-%d-%d replay rejected", i, j)
+			}
+		}
+	}
+}
+
+func BenchmarkFileStoreConsume(b *testing.B) {
+	fs, err := NewFileStore(filepath.Join(b.TempDir(), "bench.journal"), time.Hour)
+	if err != nil {
+		b.Fatalf("NewFileStore: %v", err)
+	}
+	defer fs.Close()
+	var seq atomic.Uint64
+	ctx := context.Background()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if _, err := fs.Consume(ctx, "tok-"+strconv.FormatUint(seq.Add(1), 10), 5*time.Minute); err != nil {
+				b.Errorf("Consume: %v", err)
+			}
+		}
+	})
+}

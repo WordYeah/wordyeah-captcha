@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"io"
 	"net"
 	"net/http"
@@ -128,9 +129,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/v1/public/challenge/issue", s.handleIssue)
 	s.mux.HandleFunc("/v1/challenge", s.handleIssue)
 
-	s.mux.HandleFunc("/v1/public/challenge/verify", s.handleVerify)
-	s.mux.HandleFunc("/v1/verify", s.handleVerify)
-	s.mux.HandleFunc("/v1/siteverify", s.handleVerify)
+	s.mux.HandleFunc("/v1/public/challenge/verify", s.instrumentVerify(s.handleVerify))
+	s.mux.HandleFunc("/v1/verify", s.instrumentVerify(s.handleVerify))
+	s.mux.HandleFunc("/v1/siteverify", s.instrumentVerify(s.handleVerify))
 
 	s.mux.HandleFunc("/v1/public/challenge/degrade", s.handleDegrade)
 	s.mux.HandleFunc("/v1/degrade", s.handleDegrade)
@@ -174,6 +175,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed")
 		return
 	}
+	s.metrics.SetStoreDegraded(s.store != nil && strings.Contains(s.store.Name(), "+fallback"))
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodGet {
@@ -216,6 +218,8 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed")
 		return
 	}
+	start := time.Now()
+	defer func() { s.metrics.ObserveRequestDuration("issue", time.Since(start)) }()
 
 	body, status, errMsg := readLimitedJSONMap(r)
 	if errMsg != "" {
@@ -289,6 +293,7 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.metrics.IncIssued()
+	s.metrics.IncIssueRiskTier(string(riskTier))
 	if rec := s.getUsage(); rec != nil {
 		rec.RecordIssued(sk.Sitekey, now)
 	}
@@ -374,6 +379,57 @@ func (s *Server) handleDegrade(w http.ResponseWriter, r *http.Request) {
 		"reason":           reason,
 		"sitekey":          sk.Sitekey,
 	})
+}
+
+type verifyCaptureWriter struct {
+	http.ResponseWriter
+	status int
+	body   bytes.Buffer
+}
+
+func (w *verifyCaptureWriter) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *verifyCaptureWriter) Write(p []byte) (int, error) {
+	w.body.Write(p)
+	return w.ResponseWriter.Write(p)
+}
+
+func (s *Server) instrumentVerify(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			next(w, r)
+			return
+		}
+		start := time.Now()
+		cw := &verifyCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+		next(cw, r)
+		s.metrics.ObserveRequestDuration("verify", time.Since(start))
+		s.metrics.IncVerifyResult(classifyVerifyOutcome(cw.status, cw.body.Bytes()))
+	}
+}
+
+func classifyVerifyOutcome(status int, body []byte) string {
+	if status >= 500 {
+		return "error"
+	}
+	if status >= 400 {
+		return "invalid"
+	}
+	switch {
+	case bytes.Contains(body, []byte(`"success":true`)):
+		return "ok"
+	case bytes.Contains(body, []byte(`"reason":"challenge_replayed_or_unknown"`)):
+		return "replay"
+	case bytes.Contains(body, []byte(`"reason":"challenge_expired"`)):
+		return "expired"
+	case bytes.Contains(body, []byte(`"reason":"internal_store_error"`)):
+		return "error"
+	default:
+		return "invalid"
+	}
 }
 
 func parseRemotePeerAddr(remoteAddr string) netip.Addr {

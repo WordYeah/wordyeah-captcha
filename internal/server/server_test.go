@@ -2,10 +2,12 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -390,5 +392,59 @@ func TestPassiveRiskEscalationHTTPIntegration(t *testing.T) {
 		case i == 7 && (tier != string(adaptive.RiskTierHigh) || maxNum != adaptive.RiskHighMaxNumber):
 			t.Fatalf("burst req %d expected high/%d, got %s/%d", i, adaptive.RiskHighMaxNumber, tier, maxNum)
 		}
+	}
+}
+
+type toggleFailStore struct {
+	*store.MemoryStore
+	fail atomic.Bool
+}
+
+func (s *toggleFailStore) Consume(ctx context.Context, k string, ttl time.Duration) (bool, error) {
+	if s.fail.Load() {
+		return false, errors.New("primary down")
+	}
+	return s.MemoryStore.Consume(ctx, k, ttl)
+}
+func (s *toggleFailStore) Name() string { return "redis" }
+func TestMetricsPrometheusExpansion(t *testing.T) {
+	srv, ms := newTestServer(t, "hmac-metrics-exp", nil)
+	primary := &toggleFailStore{MemoryStore: store.NewMemoryStore(time.Minute)}
+	srv.store = store.NewResilientStore(primary, ms, time.Minute)
+	defer srv.store.Close()
+	issueTok := func(addr string, hdr http.Header) string {
+		req := httptest.NewRequest(http.MethodPost, "/v1/public/challenge/issue", strings.NewReader(`{"sitekey":"wy_altcha"}`))
+		req.RemoteAddr, req.Header = addr, hdr
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return solveAltchaChallenge(t, out["challenge"].(map[string]any))
+	}
+	doVerify := func(secret, resp string) {
+		req := httptest.NewRequest(http.MethodPost, "/v1/siteverify", strings.NewReader(url.Values{"secret": {secret}, "response": {resp}}.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		srv.Handler().ServeHTTP(httptest.NewRecorder(), req)
+	}
+	baseHdr := http.Header{"Origin": {"https://example.com"}, "User-Agent": {"Mozilla/5.0 Chrome/131.0"}, "Accept": {"application/json"}, "Accept-Language": {"en-US"}}
+	elevHdr := http.Header{"Origin": {"https://example.com"}, "User-Agent": {"Mozilla/5.0 Chrome/131.0"}, "Accept": {"application/json"}, "Accept-Language": {"en-US"}, "X-Forwarded-For": {"203.0.113.30"}, http.CanonicalHeaderKey(adaptive.HeaderRiskScore): {"50"}}
+	tok := issueTok("198.51.100.30:1001", baseHdr)
+	_ = issueTok("127.0.0.1:1002", elevHdr)
+	for _, tc := range [][2]string{{"sec_altcha", tok}, {"sec_altcha", tok}, {"wrong_secret", tok}} {
+		doVerify(tc[0], tc[1])
+	}
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	for _, want := range []string{`wordyeah_issue_risk_tier_total{tier="normal"} 1`, `wordyeah_issue_risk_tier_total{tier="elevated"} 1`, `wordyeah_verify_result_total{result="ok"} 1`, `wordyeah_verify_result_total{result="replay"} 1`, `wordyeah_verify_result_total{result="invalid"} 1`, `wordyeah_request_duration_ms_count{endpoint="issue"} 2`, `wordyeah_request_duration_ms_count{endpoint="verify"} 3`, "wordyeah_store_degraded 0"} {
+		if !strings.Contains(rec.Body.String(), want) {
+			t.Fatalf("missing %q in /metrics", want)
+		}
+	}
+	primary.fail.Store(true)
+	doVerify("sec_altcha", issueTok("198.51.100.31:1003", baseHdr))
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if !strings.Contains(rec.Body.String(), "wordyeah_store_degraded 1") {
+		t.Fatalf("expected wordyeah_store_degraded 1 after failover")
 	}
 }
