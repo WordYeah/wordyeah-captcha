@@ -203,6 +203,14 @@ func applySitekeyKV(sk *SitekeyConfig, line string, subList *string, lineNo int)
 		sk.SuspendReason = unquoteYAML(val)
 	case "primary_hostname":
 		sk.PrimaryHostname = unquoteYAML(val)
+	case "agent_policy":
+		sk.AgentPolicy = unquoteYAML(val)
+	case "autopilot_enabled":
+		b, err := strconv.ParseBool(unquoteYAML(val))
+		if err != nil {
+			return fmt.Errorf("yaml line %d: invalid autopilot_enabled bool", lineNo)
+		}
+		sk.AutoPilotEnabled = b
 	case "enabled":
 		b, err := strconv.ParseBool(unquoteYAML(val))
 		if err != nil {

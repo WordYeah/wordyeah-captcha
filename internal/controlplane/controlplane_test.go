@@ -2,6 +2,9 @@ package controlplane
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -13,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wordyeah/wordyeah-captcha/internal/agentpass"
 	"github.com/wordyeah/wordyeah-captcha/internal/config"
 )
 
@@ -284,5 +288,117 @@ func TestUsageAggregatorConcurrentFlushRetryAndCap(t *testing.T) {
 	_ = capped.FlushOnce(context.Background())
 	if capped.PendingBuckets() > 3 {
 		t.Fatalf("requeue exceeded maxBuckets cap: %d", capped.PendingBuckets())
+	}
+}
+
+func TestParseSnapshotAgentKeysAndAutoPilotFields(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	pubB64 := base64.RawURLEncoding.EncodeToString(pub)
+
+	rawJSON := `{
+		"schema_version": 1,
+		"revision": 42,
+		"generated_at": "2026-12-05T00:00:00Z",
+		"sitekeys": [
+			{
+				"sitekey": "wy_pk_default_policy",
+				"secret": "wy_sk_default_policy",
+				"allowed_origins": ["https://a.example.com"],
+				"autopilot_enabled": true
+			},
+			{
+				"sitekey": "wy_pk_pow_only",
+				"secret": "wy_sk_pow_only",
+				"allowed_origins": ["https://b.example.com"],
+				"agent_policy": "pow_only",
+				"autopilot_enabled": false
+			},
+			{
+				"sitekey": "wy_pk_block_agents",
+				"secret": "wy_sk_block_agents",
+				"allowed_origins": ["https://c.example.com"],
+				"agent_policy": "block_agents"
+			}
+		],
+		"agent_public_keys": [
+			{
+				"kid": "agent-k1",
+				"public_key": "` + pubB64 + `",
+				"agent_id": "agt_crawler_01",
+				"allowed_sitekeys": ["*"],
+				"qps_limit": 20
+			}
+		],
+		"revoked_agent_jtis": ["jti_revoked_1"]
+	}`
+
+	rt, err := ParseSnapshot([]byte(rawJSON))
+	if err != nil {
+		t.Fatalf("ParseSnapshot failed: %v", err)
+	}
+	if rt.Revision != 42 {
+		t.Fatalf("expected revision 42, got %d", rt.Revision)
+	}
+	skDefault := rt.Sitekeys["wy_pk_default_policy"]
+	if skDefault.AgentPolicy != config.AgentPolicyAllowVerified || !skDefault.AutoPilotEnabled {
+		t.Fatalf("unexpected default sitekey fields: policy=%q autopilot=%v", skDefault.AgentPolicy, skDefault.AutoPilotEnabled)
+	}
+	skPow := rt.Sitekeys["wy_pk_pow_only"]
+	if skPow.AgentPolicy != config.AgentPolicyPowOnly || skPow.AutoPilotEnabled {
+		t.Fatalf("unexpected pow_only sitekey fields: policy=%q autopilot=%v", skPow.AgentPolicy, skPow.AutoPilotEnabled)
+	}
+	skBlock := rt.Sitekeys["wy_pk_block_agents"]
+	if skBlock.AgentPolicy != config.AgentPolicyBlockAgents {
+		t.Fatalf("unexpected block_agents policy: %q", skBlock.AgentPolicy)
+	}
+	if len(rt.AgentPublicKeys) != 1 || rt.AgentPublicKeys[0].KeyID != "agent-k1" {
+		t.Fatalf("expected 1 agent public key, got %+v", rt.AgentPublicKeys)
+	}
+	if rt.AgentVerifier == nil {
+		t.Fatalf("expected pre-built AgentVerifier on RuntimeState")
+	}
+
+	now := time.Date(2026, 12, 5, 1, 0, 0, 0, time.UTC)
+	validTok, err := agentpass.SignPassport(priv, agentpass.PassportClaims{
+		Version:         1,
+		KeyID:           "agent-k1",
+		JTI:             "jti_valid_1",
+		AgentID:         "agt_crawler_01",
+		AllowedSitekeys: []string{"wy_pk_default_policy"},
+		IssuedAt:        now.Add(-time.Minute).Unix(),
+		ExpiresAt:       now.Add(10 * time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("SignPassport valid: %v", err)
+	}
+	res := rt.AgentVerifier.VerifyPassport(validTok, "wy_pk_default_policy", now)
+	if !res.Valid || res.AgentID != "agt_crawler_01" {
+		t.Fatalf("expected valid passport verification, got %+v", res)
+	}
+
+	revokedTok, err := agentpass.SignPassport(priv, agentpass.PassportClaims{
+		Version:         1,
+		KeyID:           "agent-k1",
+		JTI:             "jti_revoked_1",
+		AgentID:         "agt_crawler_01",
+		AllowedSitekeys: []string{"wy_pk_default_policy"},
+		IssuedAt:        now.Add(-time.Minute).Unix(),
+		ExpiresAt:       now.Add(10 * time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("SignPassport revoked: %v", err)
+	}
+	revRes := rt.AgentVerifier.VerifyPassport(revokedTok, "wy_pk_default_policy", now)
+	if revRes.Valid || revRes.Reason != "revoked" {
+		t.Fatalf("expected revoked passport rejection, got %+v", revRes)
+	}
+
+	// Invalid agent_policy in snapshot must fail validation.
+	badJSON := `{"schema_version":1,"sitekeys":[{"sitekey":"wy_bad","secret":"sec_bad","agent_policy":"bogus"}]}`
+	if _, err := ParseSnapshot([]byte(badJSON)); err == nil {
+		t.Fatalf("expected error for invalid agent_policy")
 	}
 }

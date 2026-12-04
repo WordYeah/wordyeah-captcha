@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/wordyeah/wordyeah-captcha/internal/agentpass"
 	"github.com/wordyeah/wordyeah-captcha/internal/config"
 )
 
@@ -24,21 +25,25 @@ const (
 
 // SnapshotPayload matches the /internal/v1/snapshot wire contract.
 type SnapshotPayload struct {
-	SchemaVersion  int                    `json:"schema_version"`
-	Revision       int64                  `json:"revision"`
-	GeneratedAt    string                 `json:"generated_at"`
-	Sitekeys       []config.SitekeyConfig `json:"sitekeys"`
-	BlockedOrigins []string               `json:"blocked_origins"`
-	BlockedCIDRs   []string               `json:"blocked_cidrs"`
+	SchemaVersion    int                        `json:"schema_version"`
+	Revision         int64                      `json:"revision"`
+	GeneratedAt      string                     `json:"generated_at"`
+	Sitekeys         []config.SitekeyConfig     `json:"sitekeys"`
+	BlockedOrigins   []string                   `json:"blocked_origins"`
+	BlockedCIDRs     []string                   `json:"blocked_cidrs"`
+	AgentPublicKeys  []agentpass.PublicKeyEntry `json:"agent_public_keys,omitempty"`
+	RevokedAgentJTIs []string                   `json:"revoked_agent_jtis,omitempty"`
 }
 
 // RuntimeState is an immutable, lock-free snapshot of active sitekeys and blocklists.
 type RuntimeState struct {
-	Revision       int64
-	GeneratedAt    string
-	Sitekeys       map[string]config.SitekeyConfig
-	BlockedOrigins []string
-	BlockedCIDRs   []netip.Prefix
+	Revision        int64
+	GeneratedAt     string
+	Sitekeys        map[string]config.SitekeyConfig
+	BlockedOrigins  []string
+	BlockedCIDRs    []netip.Prefix
+	AgentPublicKeys []agentpass.PublicKeyEntry
+	AgentVerifier   *agentpass.Verifier
 }
 
 // NewStaticState builds a RuntimeState from local static sitekeys (standalone mode).
@@ -78,12 +83,28 @@ func BuildRuntimeState(snap SnapshotPayload) (*RuntimeState, error) {
 		}
 	}
 
+	var agentKeys []agentpass.PublicKeyEntry
+	var agentVerifier *agentpass.Verifier
+	if len(snap.AgentPublicKeys) > 0 {
+		agentKeys = make([]agentpass.PublicKeyEntry, len(snap.AgentPublicKeys))
+		for i, k := range snap.AgentPublicKeys {
+			cp := k
+			if len(k.AllowedSitekeys) > 0 {
+				cp.AllowedSitekeys = append([]string(nil), k.AllowedSitekeys...)
+			}
+			agentKeys[i] = cp
+		}
+		agentVerifier = agentpass.NewVerifier(agentKeys, snap.RevokedAgentJTIs)
+	}
+
 	return &RuntimeState{
-		Revision:       snap.Revision,
-		GeneratedAt:    strings.TrimSpace(snap.GeneratedAt),
-		Sitekeys:       skMap,
-		BlockedOrigins: blockedOrigins,
-		BlockedCIDRs:   blockedCIDRs,
+		Revision:        snap.Revision,
+		GeneratedAt:     strings.TrimSpace(snap.GeneratedAt),
+		Sitekeys:        skMap,
+		BlockedOrigins:  blockedOrigins,
+		BlockedCIDRs:    blockedCIDRs,
+		AgentPublicKeys: agentKeys,
+		AgentVerifier:   agentVerifier,
 	}, nil
 }
 

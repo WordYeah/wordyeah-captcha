@@ -48,12 +48,13 @@ func (h *durationHistogram) render(b *strings.Builder, endpoint string) {
 
 // Registry stores lock-free Prometheus counters, histograms, and gauges for WordYeah Captcha.
 type Registry struct {
-	issued      atomic.Uint64
-	verified    atomic.Uint64
-	rejected    atomic.Uint64
-	degraded    atomic.Uint64
-	escalations atomic.Uint64
-	rateLimited atomic.Uint64
+	issued        atomic.Uint64
+	verified      atomic.Uint64
+	rejected      atomic.Uint64
+	degraded      atomic.Uint64
+	escalations   atomic.Uint64
+	rateLimited   atomic.Uint64
+	agentVerified atomic.Uint64
 
 	riskNormal   atomic.Uint64
 	riskElevated atomic.Uint64
@@ -68,7 +69,9 @@ type Registry struct {
 	issueDuration  durationHistogram
 	verifyDuration durationHistogram
 
-	storeDegraded atomic.Uint64
+	storeDegraded        atomic.Uint64
+	autoPilotElevated    atomic.Uint64
+	autoPilotUnderAttack atomic.Uint64
 }
 
 // NewRegistry initializes a new metrics Registry.
@@ -76,12 +79,25 @@ func NewRegistry() *Registry {
 	return &Registry{}
 }
 
-func (r *Registry) IncIssued()      { r.issued.Add(1) }
-func (r *Registry) IncVerified()    { r.verified.Add(1) }
-func (r *Registry) IncRejected()    { r.rejected.Add(1) }
-func (r *Registry) IncDegraded()    { r.degraded.Add(1) }
-func (r *Registry) IncEscalations() { r.escalations.Add(1) }
-func (r *Registry) IncRateLimited() { r.rateLimited.Add(1) }
+func (r *Registry) IncIssued()        { r.issued.Add(1) }
+func (r *Registry) IncVerified()      { r.verified.Add(1) }
+func (r *Registry) IncRejected()      { r.rejected.Add(1) }
+func (r *Registry) IncDegraded()      { r.degraded.Add(1) }
+func (r *Registry) IncEscalations()   { r.escalations.Add(1) }
+func (r *Registry) IncRateLimited()   { r.rateLimited.Add(1) }
+func (r *Registry) IncAgentVerified() { r.agentVerified.Add(1) }
+
+// SetAutoPilotCounts updates the active Auto-Pilot sitekey state gauges.
+func (r *Registry) SetAutoPilotCounts(elevated, underAttack int) {
+	if elevated < 0 {
+		elevated = 0
+	}
+	if underAttack < 0 {
+		underAttack = 0
+	}
+	r.autoPilotElevated.Store(uint64(elevated))
+	r.autoPilotUnderAttack.Store(uint64(underAttack))
+}
 
 // IncIssueRiskTier increments the issue counter for the L1.5 risk tier.
 func (r *Registry) IncIssueRiskTier(tier string) {
@@ -139,6 +155,7 @@ func (r *Registry) RenderPrometheus() string {
 	writeCounter(&b, "wordyeah_challenges_degraded_total", "Total client challenge degradations recorded.", r.degraded.Load())
 	writeCounter(&b, "wordyeah_escalations_total", "Total challenges issued with adaptive tier escalation.", r.escalations.Load())
 	writeCounter(&b, "wordyeah_rate_limited_total", "Total challenge issue requests rejected by rate limits.", r.rateLimited.Load())
+	writeCounter(&b, "wordyeah_agent_verified_total", "Total AI agent requests verified via Agent Passport or RFC 9421.", r.agentVerified.Load())
 
 	b.WriteString("# HELP wordyeah_issue_risk_tier_total Total PoW challenges issued by L1.5 risk tier.\n")
 	b.WriteString("# TYPE wordyeah_issue_risk_tier_total counter\n")
@@ -162,6 +179,14 @@ func (r *Registry) RenderPrometheus() string {
 	b.WriteString("# HELP wordyeah_store_degraded Replay store degraded fallback status (1=degraded, 0=healthy).\n")
 	b.WriteString("# TYPE wordyeah_store_degraded gauge\n")
 	fmt.Fprintf(&b, "wordyeah_store_degraded %d\n", r.storeDegraded.Load())
+
+	b.WriteString("# HELP wordyeah_autopilot_elevated_sites Number of sitekeys currently in Auto-Pilot elevated state.\n")
+	b.WriteString("# TYPE wordyeah_autopilot_elevated_sites gauge\n")
+	fmt.Fprintf(&b, "wordyeah_autopilot_elevated_sites %d\n", r.autoPilotElevated.Load())
+
+	b.WriteString("# HELP wordyeah_autopilot_under_attack_sites Number of sitekeys currently in Auto-Pilot under_attack state.\n")
+	b.WriteString("# TYPE wordyeah_autopilot_under_attack_sites gauge\n")
+	fmt.Fprintf(&b, "wordyeah_autopilot_under_attack_sites %d\n", r.autoPilotUnderAttack.Load())
 	return b.String()
 }
 

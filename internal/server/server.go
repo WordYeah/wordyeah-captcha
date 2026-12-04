@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/wordyeah/wordyeah-captcha/internal/adaptive"
+	"github.com/wordyeah/wordyeah-captcha/internal/agentpass"
 	"github.com/wordyeah/wordyeah-captcha/internal/config"
 	"github.com/wordyeah/wordyeah-captcha/internal/controlplane"
 	wycrypto "github.com/wordyeah/wordyeah-captcha/internal/crypto"
@@ -25,7 +26,10 @@ import (
 	"github.com/wordyeah/wordyeah-captcha/web"
 )
 
-const maxBodyBytes = 32 * 1024
+const (
+	maxBodyBytes         = 32 * 1024
+	HeaderAutoPilotState = "X-WordYeah-AutoPilot-State"
+)
 
 type widgetAsset struct {
 	raw  []byte
@@ -61,6 +65,7 @@ type Server struct {
 	challenge      *wycrypto.Service
 	store          store.ReplayStore
 	limiter        *adaptive.Limiter
+	autoPilot      *adaptive.AutoPilot
 	metrics        *metrics.Registry
 	nowFunc        func() time.Time
 	mux            *http.ServeMux
@@ -83,6 +88,7 @@ func New(cfg *config.Config, challengeSvc *wycrypto.Service, replayStore store.R
 		challenge:      challengeSvc,
 		store:          replayStore,
 		limiter:        limiter,
+		autoPilot:      adaptive.NewAutoPilot(adaptive.AutoPilotConfig{}),
 		metrics:        reg,
 		nowFunc:        func() time.Time { return time.Now().UTC() },
 		mux:            http.NewServeMux(),
@@ -92,6 +98,11 @@ func New(cfg *config.Config, challengeSvc *wycrypto.Service, replayStore store.R
 	s.widget = s.buildWidgetAsset()
 	s.registerRoutes()
 	return s
+}
+
+// AutoPilot returns the server's EWMA Auto-Pilot adaptive defense engine.
+func (s *Server) AutoPilot() *adaptive.AutoPilot {
+	return s.autoPilot
 }
 
 // SetRuntimeState atomically replaces the active sitekey and blocklist snapshot.
@@ -196,6 +207,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/healthz", s.handleHealth)
 	s.mux.HandleFunc("/readyz", s.handleReady)
 	s.mux.HandleFunc("/metrics", s.handleMetrics)
+	s.mux.HandleFunc("/.well-known/wordyeah-agent.json", s.handleWellKnownAgent)
 
 	// Canonical public routes + short v1 aliases
 	s.mux.HandleFunc("/v1/public/widget.js", s.handleWidgetJS)
@@ -210,6 +222,26 @@ func (s *Server) registerRoutes() {
 
 	s.mux.HandleFunc("/v1/public/challenge/degrade", s.handleDegrade)
 	s.mux.HandleFunc("/v1/degrade", s.handleDegrade)
+}
+
+func (s *Server) handleWellKnownAgent(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed")
+		return
+	}
+	rt := s.loadRuntime()
+	baseURL := derivePublicBaseURL(r)
+	body := agentpass.BuildWellKnownAgentDoc(baseURL, rt.AgentPublicKeys)
+
+	h := w.Header()
+	h.Set("Content-Type", "application/json; charset=utf-8")
+	h.Set("Cache-Control", "public, max-age=300")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodGet {
+		_, _ = w.Write(body)
+	}
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -251,6 +283,10 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.metrics.SetStoreDegraded(s.store != nil && strings.Contains(s.store.Name(), "+fallback"))
+	if s.autoPilot != nil {
+		st := s.autoPilot.Stats()
+		s.metrics.SetAutoPilotCounts(st.ElevatedCount, st.UnderAttackCount)
+	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodGet {
@@ -372,6 +408,7 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 	)
 	if !decision.Allowed {
 		s.metrics.IncRateLimited()
+		s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRateLimited, 0, now)
 		if rec := s.getUsage(); rec != nil {
 			rec.RecordRateLimited(sk.Sitekey, now)
 		}
@@ -395,6 +432,18 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 		provider = strings.ToLower(reqProv)
 	}
 
+	apDec := s.autoPilot.Evaluate(sk.Sitekey, decision.Difficulty, decision.MaxNumber, provider, sk.AutoPilotEnabled, now)
+	if apDec.Tier > 0 {
+		decision.Difficulty = apDec.Difficulty
+		decision.MaxNumber = apDec.MaxNumber
+		if apDec.Provider != "" {
+			provider = apDec.Provider
+		}
+		if apDec.Tier > decision.Tier {
+			decision.Tier = apDec.Tier
+		}
+	}
+
 	issued, err := s.challenge.Issue(wycrypto.IssueParams{
 		Provider:   provider,
 		Sitekey:    sk.Sitekey,
@@ -413,6 +462,7 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 
 	s.metrics.IncIssued()
 	s.metrics.IncIssueRiskTier(string(riskTier))
+	s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeIssued, 0, now)
 	if rec := s.getUsage(); rec != nil {
 		rec.RecordIssued(sk.Sitekey, now)
 	}
@@ -423,7 +473,12 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	apState := apDec.State
+	if apState == "" {
+		apState = adaptive.StateNormal
+	}
 	w.Header().Set(adaptive.HeaderRiskTier, string(riskTier))
+	w.Header().Set(HeaderAutoPilotState, apState)
 	writeJSON(w, http.StatusOK, issueResponse{
 		ChallengeID:    issued.ChallengeID,
 		Provider:       issued.Provider,
@@ -479,9 +534,11 @@ func (s *Server) handleDegrade(w http.ResponseWriter, r *http.Request) {
 		reason = "challenge_client_degraded"
 	}
 
+	now := s.nowFunc()
 	s.metrics.IncDegraded()
+	s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeDegraded, 0, now)
 	if rec := s.getUsage(); rec != nil {
-		rec.RecordDegraded(sk.Sitekey, s.nowFunc())
+		rec.RecordDegraded(sk.Sitekey, now)
 	}
 	writeJSON(w, http.StatusAccepted, degradeResponse{
 		Status:          "pending_moderation",

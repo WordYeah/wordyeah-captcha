@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wordyeah/wordyeah-captcha/internal/adaptive"
+	"github.com/wordyeah/wordyeah-captcha/internal/agentpass"
 	"github.com/wordyeah/wordyeah-captcha/internal/config"
 	wycrypto "github.com/wordyeah/wordyeah-captcha/internal/crypto"
 )
@@ -22,6 +24,14 @@ var (
 	errInternalError        = []string{"internal-error"}
 	errTimeoutOrDuplicate   = []string{"timeout-or-duplicate"}
 	errBadRequest           = []string{"bad-request"}
+
+	errAgentBlocked       = []string{"agent-blocked"}
+	errAgentPowRequired   = []string{"agent-pow-required"}
+	errInvalidAgentPass   = []string{"invalid-agent-passport"}
+	errAgentExpired       = []string{"agent-passport-expired"}
+	errAgentRevoked       = []string{"agent-passport-revoked"}
+	errAgentSitekeyDenied = []string{"agent-sitekey-not-allowed"}
+	errAgentRateLimited   = []string{"agent-rate-limited"}
 )
 
 var reasonToErrorCodes = map[string][]string{
@@ -35,6 +45,16 @@ var reasonToErrorCodes = map[string][]string{
 	"invalid_pow_solution":          errInvalidInputResponse,
 	"invalid_signature":             errInvalidInputResponse,
 	"unsupported_provider":          errBadRequest,
+}
+
+var agentReasonToErrorCodes = map[string][]string{
+	"invalid_format":      errInvalidAgentPass,
+	"unknown_key":         errInvalidAgentPass,
+	"invalid_signature":   errInvalidAgentPass,
+	"expired":             errAgentExpired,
+	"revoked":             errAgentRevoked,
+	"sitekey_not_allowed": errAgentSitekeyDenied,
+	"agent_rate_limited":  errAgentRateLimited,
 }
 
 type verifyTokenField struct {
@@ -159,15 +179,18 @@ func (req *verifyRequest) extractToken() any {
 }
 
 type verifyResponse struct {
-	Success     bool     `json:"success"`
-	OK          bool     `json:"ok"`
-	Verified    bool     `json:"verified"`
-	Reason      string   `json:"reason"`
-	ChallengeID string   `json:"challenge_id"`
-	ChallengeTS string   `json:"challenge_ts"`
-	Hostname    string   `json:"hostname"`
-	Provider    string   `json:"provider"`
-	ErrorCodes  []string `json:"error-codes"`
+	Success       bool     `json:"success"`
+	OK            bool     `json:"ok"`
+	Verified      bool     `json:"verified"`
+	Reason        string   `json:"reason"`
+	ChallengeID   string   `json:"challenge_id"`
+	ChallengeTS   string   `json:"challenge_ts"`
+	Hostname      string   `json:"hostname"`
+	Provider      string   `json:"provider"`
+	ErrorCodes    []string `json:"error-codes"`
+	PrincipalType string   `json:"principal_type,omitempty"`
+	AgentID       string   `json:"agent_id,omitempty"`
+	AuthMethod    string   `json:"auth_method,omitempty"`
 }
 
 func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
@@ -208,8 +231,19 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 	}
 
 	rawToken := req.extractToken()
+	rawTokenStr, _ := rawToken.(string)
+
+	// Agent Passport / RFC 9421 fast path.
+	agentPassHeader := strings.TrimSpace(r.Header.Get(agentpass.HeaderAgentPass))
+	hasRFC9421 := strings.TrimSpace(r.Header.Get("Signature-Input")) != "" && strings.TrimSpace(r.Header.Get("Signature")) != ""
+	if agentPassHeader != "" || agentpass.IsPassportToken(rawTokenStr) || hasRFC9421 {
+		s.handleVerifyAgent(w, r, sk, agentPassHeader, rawTokenStr, now)
+		return
+	}
+
 	if rawToken == nil {
 		s.metrics.IncRejected()
+		s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
 		if rec := s.getUsage(); rec != nil {
 			rec.RecordRejected(sk.Sitekey, now)
 		}
@@ -229,6 +263,7 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 	res := s.challenge.VerifyPayload(rawToken, requestedProvider, sk.Sitekey, now)
 	if !res.Valid {
 		s.metrics.IncRejected()
+		s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
 		if rec := s.getUsage(); rec != nil {
 			rec.RecordRejected(sk.Sitekey, now)
 		}
@@ -251,6 +286,7 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 	consumed, err := s.store.Consume(r.Context(), res.ReplayKey, ttl)
 	if err != nil {
 		s.metrics.IncRejected()
+		s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
 		if rec := s.getUsage(); rec != nil {
 			rec.RecordRejected(sk.Sitekey, now)
 		}
@@ -259,6 +295,7 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 	}
 	if !consumed {
 		s.metrics.IncRejected()
+		s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
 		if rec := s.getUsage(); rec != nil {
 			rec.RecordRejected(sk.Sitekey, now)
 		}
@@ -266,12 +303,92 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	solveMs := resolveSolveMs(res, &req, sk.TTLSeconds, now)
 	s.metrics.IncVerified()
+	s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeVerified, solveMs, now)
 	if rec := s.getUsage(); rec != nil {
-		solveMs := resolveSolveMs(res, &req, sk.TTLSeconds, now)
 		rec.RecordVerifiedWithSolveMs(sk.Sitekey, now, solveMs)
 	}
-	writeJSON(w, http.StatusOK, buildVerifyResponse(true, "verified", res.ChallengeID, res.Provider, sk.PrimaryHostname, now, nil))
+	resp := buildVerifyResponse(true, "verified", res.ChallengeID, res.Provider, sk.PrimaryHostname, now, nil)
+	resp.PrincipalType = "human"
+	resp.AuthMethod = res.Provider
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleVerifyAgent(w http.ResponseWriter, r *http.Request, sk config.SitekeyConfig, agentPassHeader, rawTokenStr string, now time.Time) {
+	switch sk.EffectiveAgentPolicy() {
+	case config.AgentPolicyBlockAgents:
+		s.metrics.IncRejected()
+		s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
+		if rec := s.getUsage(); rec != nil {
+			rec.RecordRejected(sk.Sitekey, now)
+		}
+		resp := buildVerifyResponse(false, "agent_blocked_by_policy", "", sk.Provider, sk.PrimaryHostname, now, errAgentBlocked)
+		resp.PrincipalType = "unknown_bot"
+		writeJSON(w, http.StatusOK, resp)
+		return
+	case config.AgentPolicyPowOnly:
+		s.metrics.IncRejected()
+		s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
+		if rec := s.getUsage(); rec != nil {
+			rec.RecordRejected(sk.Sitekey, now)
+		}
+		resp := buildVerifyResponse(false, "agent_pow_required", "", sk.Provider, sk.PrimaryHostname, now, errAgentPowRequired)
+		resp.PrincipalType = "unknown_bot"
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+
+	rt := s.loadRuntime()
+	if rt.AgentVerifier == nil {
+		s.metrics.IncRejected()
+		s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
+		if rec := s.getUsage(); rec != nil {
+			rec.RecordRejected(sk.Sitekey, now)
+		}
+		resp := buildVerifyResponse(false, "agent_verifier_unconfigured", "", sk.Provider, sk.PrimaryHostname, now, errInvalidAgentPass)
+		resp.PrincipalType = "unknown_bot"
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+
+	var ares agentpass.VerifyResult
+	if agentPassHeader != "" {
+		ares = rt.AgentVerifier.VerifyPassport(agentPassHeader, sk.Sitekey, now)
+	} else if agentpass.IsPassportToken(rawTokenStr) {
+		ares = rt.AgentVerifier.VerifyPassport(rawTokenStr, sk.Sitekey, now)
+	} else {
+		ares = rt.AgentVerifier.VerifyRFC9421Request(r, sk.Sitekey, now)
+	}
+
+	if ares.Valid {
+		s.metrics.IncAgentVerified()
+		s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeAgentVerified, 0, now)
+		if rec := s.getUsage(); rec != nil {
+			rec.RecordVerified(sk.Sitekey, now)
+		}
+		resp := buildVerifyResponse(true, "verified", ares.JTI, ares.AuthMethod, sk.PrimaryHostname, now, nil)
+		resp.PrincipalType = agentpass.PrincipalVerifiedAgent
+		resp.AgentID = ares.AgentID
+		resp.AuthMethod = ares.AuthMethod
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+
+	s.metrics.IncRejected()
+	s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
+	if rec := s.getUsage(); rec != nil {
+		rec.RecordRejected(sk.Sitekey, now)
+	}
+	codes := agentReasonToErrorCodes[ares.Reason]
+	if len(codes) == 0 {
+		codes = errInvalidAgentPass
+	}
+	resp := buildVerifyResponse(false, ares.Reason, ares.JTI, ares.AuthMethod, sk.PrimaryHostname, now, codes)
+	resp.PrincipalType = "unknown_bot"
+	resp.AgentID = ares.AgentID
+	resp.AuthMethod = ares.AuthMethod
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func resolveSolveMs(res wycrypto.VerifyResult, req *verifyRequest, ttlSeconds int, now time.Time) int64 {

@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/wordyeah/wordyeah-captcha/internal/adaptive"
 	"github.com/wordyeah/wordyeah-captcha/internal/config"
 	wycrypto "github.com/wordyeah/wordyeah-captcha/internal/crypto"
 )
@@ -186,6 +187,7 @@ func (s *Server) guardCrossSiteVerify(w http.ResponseWriter, req *verifyRequest,
 	}
 	provider := detectProviderFromHeader(requestedProvider, hdr)
 	s.metrics.IncRejected()
+	s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
 	if rec := s.getUsage(); rec != nil {
 		rec.RecordRejected(sk.Sitekey, now)
 	}
@@ -448,4 +450,29 @@ func writeJSONError(w http.ResponseWriter, status int, detail string) {
 
 func writePolicyJSONError(w http.ResponseWriter, status int, code string) {
 	writeJSON(w, status, policyErrorResponse{Error: code, Detail: code})
+}
+
+const defaultPublicBaseURL = "https://captcha.wenpai.net"
+
+func derivePublicBaseURL(r *http.Request) string {
+	if r == nil {
+		return defaultPublicBaseURL
+	}
+	host := strings.TrimSpace(r.Host)
+	if host == "" {
+		return defaultPublicBaseURL
+	}
+	proto := "https"
+	if xfp := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); xfp != "" {
+		if comma := strings.IndexByte(xfp, ','); comma >= 0 {
+			xfp = xfp[:comma]
+		}
+		p := strings.ToLower(strings.TrimSpace(xfp))
+		if p == "http" || p == "https" {
+			proto = p
+		}
+	} else if r.TLS == nil && r.URL != nil && strings.EqualFold(r.URL.Scheme, "http") {
+		proto = "http"
+	}
+	return proto + "://" + host
 }

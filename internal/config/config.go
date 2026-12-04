@@ -20,6 +20,10 @@ const (
 	DefaultTTLSeconds         = 300
 	DefaultRateLimitPerMinute = 60
 	DefaultTrustedProxies     = "127.0.0.1,::1"
+
+	AgentPolicyAllowVerified = "allow_verified"
+	AgentPolicyPowOnly       = "pow_only"
+	AgentPolicyBlockAgents   = "block_agents"
 )
 
 // SitekeyConfig holds per-sitekey settings.
@@ -41,6 +45,17 @@ type SitekeyConfig struct {
 	WhiteLabelAllowed       bool     `json:"white_label_allowed,omitempty"`
 	GraceEscalated          bool     `json:"grace_escalated,omitempty"`
 	PrimaryHostname         string   `json:"primary_hostname,omitempty"`
+	AgentPolicy             string   `json:"agent_policy,omitempty"`
+	AutoPilotEnabled        bool     `json:"autopilot_enabled,omitempty"`
+}
+
+// EffectiveAgentPolicy returns the normalized agent policy (defaulting to allow_verified).
+func (s SitekeyConfig) EffectiveAgentPolicy() string {
+	p := strings.ToLower(strings.TrimSpace(s.AgentPolicy))
+	if p == "" {
+		return AgentPolicyAllowVerified
+	}
+	return p
 }
 
 // IsEnabled reports whether this sitekey is active (defaults to true).
@@ -224,6 +239,15 @@ func NormalizeSitekeys(sitekeys []SitekeyConfig) error {
 		}
 		if sk.PrimaryHostname == "" {
 			sk.PrimaryHostname = derivePrimaryHostname(sk.AllowedOrigins)
+		}
+		sk.AgentPolicy = strings.ToLower(strings.TrimSpace(sk.AgentPolicy))
+		if sk.AgentPolicy == "" {
+			sk.AgentPolicy = AgentPolicyAllowVerified
+		}
+		switch sk.AgentPolicy {
+		case AgentPolicyAllowVerified, AgentPolicyPowOnly, AgentPolicyBlockAgents:
+		default:
+			return fmt.Errorf("sitekey %q has invalid agent_policy %q", sk.Sitekey, sk.AgentPolicy)
 		}
 	}
 	return nil

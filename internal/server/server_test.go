@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -21,7 +23,9 @@ import (
 	"time"
 
 	"github.com/wordyeah/wordyeah-captcha/internal/adaptive"
+	"github.com/wordyeah/wordyeah-captcha/internal/agentpass"
 	"github.com/wordyeah/wordyeah-captcha/internal/config"
+	"github.com/wordyeah/wordyeah-captcha/internal/controlplane"
 	wycrypto "github.com/wordyeah/wordyeah-captcha/internal/crypto"
 	"github.com/wordyeah/wordyeah-captcha/internal/metrics"
 	"github.com/wordyeah/wordyeah-captcha/internal/store"
@@ -1045,4 +1049,454 @@ func BenchmarkHTTPVerify(b *testing.B) {
 			}
 		}
 	})
+}
+
+func TestWellKnownAgentDiscoveryDoc(t *testing.T) {
+	srv, ms := newTestServer(t, "test-hmac-wellknown", nil)
+	defer ms.Close()
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	pubB64 := base64.RawURLEncoding.EncodeToString(pub)
+	privB64 := base64.RawURLEncoding.EncodeToString(priv)
+
+	rt, err := controlplane.BuildRuntimeState(controlplane.SnapshotPayload{
+		SchemaVersion: 1,
+		Revision:      7,
+		Sitekeys:      srv.cfg.Sitekeys,
+		AgentPublicKeys: []agentpass.PublicKeyEntry{
+			{
+				KeyID:           "edge-ed25519-k1",
+				PublicKey:       pubB64,
+				AgentID:         "agt_verifier",
+				AllowedSitekeys: []string{"*"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildRuntimeState: %v", err)
+	}
+	srv.SetRuntimeState(rt)
+
+	req := httptest.NewRequest(http.MethodGet, "/.well-known/wordyeah-agent.json", nil)
+	req.Host = "edge.wordyeah.test"
+	req.Header.Set("X-Forwarded-Proto", "https")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /.well-known/wordyeah-agent.json status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if cc := rec.Header().Get("Cache-Control"); cc != "public, max-age=300" {
+		t.Fatalf("unexpected Cache-Control: %q", cc)
+	}
+	rawBody := rec.Body.String()
+	if strings.Contains(rawBody, privB64) || strings.Contains(rawBody, `"d"`) {
+		t.Fatalf("well-known document leaked private key material")
+	}
+
+	var doc struct {
+		SchemaVersion string   `json:"schema_version"`
+		Service       string   `json:"service"`
+		AuthMethods   []string `json:"auth_methods"`
+		PoWProtocols  []string `json:"pow_protocols"`
+		Endpoints     struct {
+			Issue      string `json:"issue"`
+			SiteVerify string `json:"siteverify"`
+			Widget     string `json:"widget"`
+		} `json:"endpoints"`
+		PublicKeys []struct {
+			KeyID string `json:"kid"`
+			Kty   string `json:"kty"`
+			Crv   string `json:"crv"`
+			X     string `json:"x"`
+		} `json:"public_keys"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+		t.Fatalf("unmarshal well-known doc: %v", err)
+	}
+	if doc.Service != "wordyeah-captcha" || len(doc.AuthMethods) < 2 || len(doc.PoWProtocols) < 2 {
+		t.Fatalf("unexpected well-known metadata: %+v", doc)
+	}
+	if doc.Endpoints.SiteVerify != "https://edge.wordyeah.test/v1/siteverify" {
+		t.Fatalf("unexpected derived endpoint: %q", doc.Endpoints.SiteVerify)
+	}
+	if len(doc.PublicKeys) != 1 || doc.PublicKeys[0].KeyID != "edge-ed25519-k1" ||
+		doc.PublicKeys[0].Kty != "OKP" || doc.PublicKeys[0].Crv != "Ed25519" || doc.PublicKeys[0].X != pubB64 {
+		t.Fatalf("unexpected JWKS public_keys: %+v", doc.PublicKeys)
+	}
+
+	// HEAD must return 200 with empty body.
+	headReq := httptest.NewRequest(http.MethodHead, "/.well-known/wordyeah-agent.json", nil)
+	headReq.Host = ""
+	headRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(headRec, headReq)
+	if headRec.Code != http.StatusOK || headRec.Body.Len() != 0 {
+		t.Fatalf("HEAD well-known failed: code=%d len=%d", headRec.Code, headRec.Body.Len())
+	}
+
+	// Empty Host falls back to https://captcha.wenpai.net.
+	fbReq := httptest.NewRequest(http.MethodGet, "/.well-known/wordyeah-agent.json", nil)
+	fbReq.Host = ""
+	fbRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(fbRec, fbReq)
+	if !strings.Contains(fbRec.Body.String(), "https://captcha.wenpai.net/v1/siteverify") {
+		t.Fatalf("expected fallback base URL in well-known doc: %s", fbRec.Body.String())
+	}
+}
+
+func TestSiteVerifyAgentPassportAndRFC9421EndToEnd(t *testing.T) {
+	srv, ms := newTestServer(t, "test-hmac-agent-e2e", nil)
+	defer ms.Close()
+
+	fixedNow := time.Date(2026, 12, 5, 2, 0, 0, 0, time.UTC)
+	srv.nowFunc = func() time.Time { return fixedNow }
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	pubB64 := base64.RawURLEncoding.EncodeToString(pub)
+
+	validPassport, err := agentpass.SignPassport(priv, agentpass.PassportClaims{
+		Version:         1,
+		KeyID:           "agent-k1",
+		JTI:             "jti_ok_001",
+		AgentID:         "agt_research_bot",
+		AllowedSitekeys: []string{"wy_allow", "wy_pow_only", "wy_block"},
+		QPSLimit:        50,
+		IssuedAt:        fixedNow.Add(-time.Minute).Unix(),
+		ExpiresAt:       fixedNow.Add(10 * time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("SignPassport valid: %v", err)
+	}
+
+	revokedPassport, err := agentpass.SignPassport(priv, agentpass.PassportClaims{
+		Version:         1,
+		KeyID:           "agent-k1",
+		JTI:             "jti_revoked_999",
+		AgentID:         "agt_research_bot",
+		AllowedSitekeys: []string{"wy_allow"},
+		IssuedAt:        fixedNow.Add(-time.Minute).Unix(),
+		ExpiresAt:       fixedNow.Add(10 * time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("SignPassport revoked: %v", err)
+	}
+
+	// 0. Unconfigured verifier (standalone NewStaticState without agent keys) returns agent_verifier_unconfigured.
+	{
+		req := httptest.NewRequest(http.MethodPost, "/v1/siteverify", strings.NewReader(`{"secret":"sec_altcha"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(agentpass.HeaderAgentPass, validPassport)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		var resp verifyResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode unconfigured resp: %v", err)
+		}
+		if resp.Success || resp.Reason != "agent_verifier_unconfigured" || resp.PrincipalType != "unknown_bot" {
+			t.Fatalf("expected agent_verifier_unconfigured, got %+v", resp)
+		}
+	}
+
+	// Load RuntimeState with three policies and pre-built Ed25519 verifier.
+	rt, err := controlplane.BuildRuntimeState(controlplane.SnapshotPayload{
+		SchemaVersion: 1,
+		Revision:      10,
+		Sitekeys: []config.SitekeyConfig{
+			{
+				Sitekey:        "wy_allow",
+				Secret:         "sec_allow",
+				Provider:       wycrypto.ProviderAltcha,
+				AllowedOrigins: []string{"https://example.com"},
+				MaxNumber:      1000,
+				Difficulty:     2,
+				TTLSeconds:     120,
+				AgentPolicy:    config.AgentPolicyAllowVerified,
+			},
+			{
+				Sitekey:        "wy_pow_only",
+				Secret:         "sec_pow_only",
+				Provider:       wycrypto.ProviderAltcha,
+				AllowedOrigins: []string{"https://example.com"},
+				AgentPolicy:    config.AgentPolicyPowOnly,
+			},
+			{
+				Sitekey:        "wy_block",
+				Secret:         "sec_block",
+				Provider:       wycrypto.ProviderAltcha,
+				AllowedOrigins: []string{"https://example.com"},
+				AgentPolicy:    config.AgentPolicyBlockAgents,
+			},
+		},
+		AgentPublicKeys: []agentpass.PublicKeyEntry{
+			{
+				KeyID:           "agent-k1",
+				PublicKey:       pubB64,
+				AgentID:         "agt_research_bot",
+				AllowedSitekeys: []string{"wy_allow", "wy_pow_only", "wy_block"},
+				QPSLimit:        50,
+			},
+		},
+		RevokedAgentJTIs: []string{"jti_revoked_999"},
+	})
+	if err != nil {
+		t.Fatalf("BuildRuntimeState: %v", err)
+	}
+	srv.SetRuntimeState(rt)
+
+	// 1. Valid wy_ap_v1 via X-WordYeah-Agent-Pass header.
+	{
+		req := httptest.NewRequest(http.MethodPost, "/v1/siteverify", strings.NewReader(`{"secret":"sec_allow"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(agentpass.HeaderAgentPass, validPassport)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		var resp verifyResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode header passport resp: %v", err)
+		}
+		if !resp.Success || resp.PrincipalType != "verified_agent" || resp.AgentID != "agt_research_bot" ||
+			resp.AuthMethod != agentpass.AuthMethodPassportV1 || resp.ChallengeID != "jti_ok_001" {
+			t.Fatalf("unexpected header passport resp: %+v", resp)
+		}
+	}
+
+	// 2. Valid wy_ap_v1 via JSON body response field.
+	{
+		body, _ := json.Marshal(map[string]string{
+			"secret":   "sec_allow",
+			"response": validPassport,
+		})
+		req := httptest.NewRequest(http.MethodPost, "/v1/siteverify", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		var resp verifyResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode body passport resp: %v", err)
+		}
+		if !resp.Success || resp.PrincipalType != "verified_agent" || resp.AgentID != "agt_research_bot" ||
+			resp.AuthMethod != agentpass.AuthMethodPassportV1 {
+			t.Fatalf("unexpected body passport resp: %+v", resp)
+		}
+	}
+
+	// 3. Valid RFC 9421 Ed25519 Signature-Input + Signature headers.
+	{
+		req := httptest.NewRequest(http.MethodPost, "https://captcha.wenpai.net/v1/siteverify", strings.NewReader(`{"secret":"sec_allow"}`))
+		req.Header.Set("Content-Type", "application/json")
+		if err := agentpass.SignRFC9421Request(req, "agent-k1", priv, fixedNow.Add(-10*time.Second), fixedNow.Add(2*time.Minute)); err != nil {
+			t.Fatalf("SignRFC9421Request: %v", err)
+		}
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		var resp verifyResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode rfc9421 resp: %v", err)
+		}
+		if !resp.Success || resp.PrincipalType != "verified_agent" || resp.AgentID != "agt_research_bot" ||
+			resp.AuthMethod != agentpass.AuthMethodRFC9421 {
+			t.Fatalf("unexpected rfc9421 resp: %+v", resp)
+		}
+	}
+
+	// 4. Revoked JTI rejection.
+	{
+		req := httptest.NewRequest(http.MethodPost, "/v1/siteverify", strings.NewReader(`{"secret":"sec_allow"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(agentpass.HeaderAgentPass, revokedPassport)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		var resp verifyResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode revoked resp: %v", err)
+		}
+		if resp.Success || resp.Reason != "revoked" || resp.PrincipalType != "unknown_bot" ||
+			len(resp.ErrorCodes) != 1 || resp.ErrorCodes[0] != "agent-passport-revoked" {
+			t.Fatalf("unexpected revoked resp: %+v", resp)
+		}
+	}
+
+	// 5. agent_policy="pow_only" rejects agent passport.
+	{
+		req := httptest.NewRequest(http.MethodPost, "/v1/siteverify", strings.NewReader(`{"secret":"sec_pow_only"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(agentpass.HeaderAgentPass, validPassport)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		var resp verifyResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode pow_only resp: %v", err)
+		}
+		if resp.Success || resp.Reason != "agent_pow_required" || resp.PrincipalType != "unknown_bot" ||
+			len(resp.ErrorCodes) != 1 || resp.ErrorCodes[0] != "agent-pow-required" {
+			t.Fatalf("unexpected pow_only resp: %+v", resp)
+		}
+	}
+
+	// 6. agent_policy="block_agents" rejects agent passport.
+	{
+		req := httptest.NewRequest(http.MethodPost, "/v1/siteverify", strings.NewReader(`{"secret":"sec_block"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(agentpass.HeaderAgentPass, validPassport)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		var resp verifyResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode block_agents resp: %v", err)
+		}
+		if resp.Success || resp.Reason != "agent_blocked_by_policy" || resp.PrincipalType != "unknown_bot" ||
+			len(resp.ErrorCodes) != 1 || resp.ErrorCodes[0] != "agent-blocked" {
+			t.Fatalf("unexpected block_agents resp: %+v", resp)
+		}
+	}
+
+	// 7. Human PoW path returns principal_type: "human" and auth_method: "altcha-sha256-v1".
+	{
+		issueReq := httptest.NewRequest(http.MethodPost, "/v1/public/challenge/issue", strings.NewReader(`{"sitekey":"wy_allow"}`))
+		issueReq.RemoteAddr = "127.0.0.1:12345"
+		issueReq.Header.Set("Origin", "https://example.com")
+		issueRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(issueRec, issueReq)
+		if issueRec.Code != http.StatusOK {
+			t.Fatalf("issue status=%d body=%s", issueRec.Code, issueRec.Body.String())
+		}
+		var issued map[string]any
+		if err := json.Unmarshal(issueRec.Body.Bytes(), &issued); err != nil {
+			t.Fatalf("decode issue: %v", err)
+		}
+		tok := solveAltchaChallenge(t, issued["challenge"].(map[string]any))
+
+		body, _ := json.Marshal(map[string]string{
+			"secret":   "sec_allow",
+			"response": tok,
+		})
+		vReq := httptest.NewRequest(http.MethodPost, "/v1/siteverify", bytes.NewReader(body))
+		vReq.Header.Set("Content-Type", "application/json")
+		vRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(vRec, vReq)
+		var resp verifyResponse
+		if err := json.Unmarshal(vRec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode human verify resp: %v", err)
+		}
+		if !resp.Success || resp.PrincipalType != "human" || resp.AuthMethod != wycrypto.ProviderAltcha {
+			t.Fatalf("expected human PoW verify response, got %+v", resp)
+		}
+	}
+
+	// 8. Prometheus /metrics must expose wordyeah_agent_verified_total = 3.
+	{
+		mRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(mRec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		if !strings.Contains(mRec.Body.String(), "wordyeah_agent_verified_total 3\n") {
+			t.Fatalf("expected wordyeah_agent_verified_total 3 in /metrics, got:\n%s", mRec.Body.String())
+		}
+	}
+}
+
+func TestAutoPilotEscalatesIssueUnderAttack(t *testing.T) {
+	srv, ms := newTestServer(t, "test-hmac-autopilot", nil)
+	defer ms.Close()
+
+	fixedNow := time.Date(2026, 12, 5, 3, 0, 0, 0, time.UTC)
+	srv.nowFunc = func() time.Time { return fixedNow }
+
+	rt, err := controlplane.BuildRuntimeState(controlplane.SnapshotPayload{
+		SchemaVersion: 1,
+		Revision:      1,
+		Sitekeys: []config.SitekeyConfig{
+			{
+				Sitekey:            "wy_ap_site",
+				Secret:             "sec_ap_site",
+				Provider:           wycrypto.ProviderAltcha,
+				AllowedOrigins:     []string{"https://example.com"},
+				MaxNumber:          1000,
+				Difficulty:         2,
+				TTLSeconds:         120,
+				RateLimitPerMinute: 600,
+				AutoPilotEnabled:   true,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildRuntimeState: %v", err)
+	}
+	srv.SetRuntimeState(rt)
+
+	// Baseline issue should be normal with altcha-sha256-v1.
+	{
+		req := httptest.NewRequest(http.MethodPost, "/v1/public/challenge/issue", strings.NewReader(`{"sitekey":"wy_ap_site"}`))
+		req.RemoteAddr = "127.0.0.1:20001"
+		req.Header.Set("Origin", "https://example.com")
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36")
+		req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("baseline issue failed: %d %s", rec.Code, rec.Body.String())
+		}
+		if st := rec.Header().Get(HeaderAutoPilotState); st != adaptive.StateNormal {
+			t.Fatalf("expected X-WordYeah-AutoPilot-State=normal, got %q", st)
+		}
+		var resp issueResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode baseline issue: %v", err)
+		}
+		if resp.Provider != wycrypto.ProviderAltcha {
+			t.Fatalf("expected baseline provider altcha-sha256-v1, got %q", resp.Provider)
+		}
+	}
+
+	// Simulate sustained high rejection ratio (45 rejections, 5 verified -> 90% anomaly rate, >= 40 samples).
+	for i := 0; i < 45; i++ {
+		srv.AutoPilot().Record("wy_ap_site", adaptive.OutcomeRejected, 0, fixedNow)
+	}
+	for i := 0; i < 5; i++ {
+		srv.AutoPilot().Record("wy_ap_site", adaptive.OutcomeVerified, 300, fixedNow)
+	}
+
+	// Next /issue must escalate to wordyeah-pow-v2 and emit X-WordYeah-AutoPilot-State: under_attack.
+	{
+		req := httptest.NewRequest(http.MethodPost, "/v1/public/challenge/issue", strings.NewReader(`{"sitekey":"wy_ap_site"}`))
+		req.RemoteAddr = "127.0.0.1:20002"
+		req.Header.Set("Origin", "https://example.com")
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36")
+		req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("under-attack issue failed: %d %s", rec.Code, rec.Body.String())
+		}
+		if st := rec.Header().Get(HeaderAutoPilotState); st != adaptive.StateUnderAttack {
+			t.Fatalf("expected X-WordYeah-AutoPilot-State=under_attack, got %q", st)
+		}
+		var resp issueResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode under-attack issue: %v", err)
+		}
+		if resp.Provider != wycrypto.ProviderPowV2 {
+			t.Fatalf("expected Auto-Pilot provider upgrade to wordyeah-pow-v2, got %q", resp.Provider)
+		}
+		if resp.EscalationTier < 2 {
+			t.Fatalf("expected escalation_tier >= 2 under attack, got %d", resp.EscalationTier)
+		}
+	}
+
+	// /metrics must export Auto-Pilot under_attack gauge = 1.
+	{
+		mRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(mRec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		body := mRec.Body.String()
+		if !strings.Contains(body, "wordyeah_autopilot_under_attack_sites 1\n") {
+			t.Fatalf("expected wordyeah_autopilot_under_attack_sites 1 in /metrics, got:\n%s", body)
+		}
+		if !strings.Contains(body, "wordyeah_autopilot_elevated_sites 0\n") {
+			t.Fatalf("expected wordyeah_autopilot_elevated_sites 0 in /metrics, got:\n%s", body)
+		}
+	}
 }
