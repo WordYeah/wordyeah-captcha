@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"hash"
-	"net/url"
 	"strconv"
 	"time"
 )
@@ -68,6 +67,11 @@ func (s *Service) IssuePowV2(sitekey string, maxNumber int, ttlSec int, now time
 	return s.issuePowV2(sitekey, maxNumber, now.Add(time.Duration(ttlSec)*time.Second).Unix())
 }
 
+type powV2IssuedSlab struct {
+	issued     IssuedChallenge
+	challenges [powV2HighCount]string
+}
+
 func (s *Service) issuePowV2(sitekey string, maxNumber int, expiresAt int64) (*IssuedChallenge, error) {
 	count, subMax := splitPowV2Params(maxNumber)
 
@@ -80,44 +84,70 @@ func (s *Service) issuePowV2(sitekey string, maxNumber int, expiresAt int64) (*I
 		return nil, err
 	}
 	hex.Encode(sb.hexOut[:32], sb.sum[:16])
-	sb.buf = append(sb.buf[:0], sb.hexOut[:32]...)
-	sb.buf = append(sb.buf, "?expires="...)
-	sb.buf = strconv.AppendInt(sb.buf, expiresAt, 10)
-	sb.buf = append(sb.buf, "&sitekey="...)
-	sb.buf = append(sb.buf, url.QueryEscape(sitekey)...)
-	sb.buf = append(sb.buf, "&count="...)
-	sb.buf = strconv.AppendInt(sb.buf, int64(count), 10)
-	sb.buf = append(sb.buf, "&submax="...)
-	sb.buf = strconv.AppendInt(sb.buf, int64(subMax), 10)
-	salt := string(sb.buf)
 
-	challenges := make([]string, count)
+	// Build salt directly into sb.decodeBuf (which becomes the single-slab output arena:
+	// [salt | ch0(64) | ... | ch_{count-1}(64) | signature(64)]).
+	arenaBuf := append(sb.decodeBuf[:0], sb.hexOut[:32]...)
+	arenaBuf = append(arenaBuf, "?expires="...)
+	arenaBuf = strconv.AppendInt(arenaBuf, expiresAt, 10)
+	arenaBuf = append(arenaBuf, "&sitekey="...)
+	arenaBuf = appendQueryEscaped(arenaBuf, sitekey)
+	arenaBuf = append(arenaBuf, "&count="...)
+	arenaBuf = strconv.AppendInt(arenaBuf, int64(count), 10)
+	arenaBuf = append(arenaBuf, "&submax="...)
+	arenaBuf = strconv.AppendInt(arenaBuf, int64(subMax), 10)
+	saltLen := len(arenaBuf)
+
+	// Prepare signing message in sb.b64Src: salt|ch0,ch1,...,ch_{k-1}
+	signMsg := append(sb.b64Src[:0], arenaBuf[:saltLen]...)
+	signMsg = append(signMsg, '|')
+
 	for i := 0; i < count; i++ {
 		sol, err := randomInt64(sb, int64(subMax))
 		if err != nil {
 			return nil, fmt.Errorf("random sub-puzzle solution: %w", err)
 		}
-		sb.buf = appendPowV2HashInput(sb.buf[:0], salt, i, sol)
+		sb.buf = append(sb.buf[:0], arenaBuf[:saltLen]...)
+		sb.buf = append(sb.buf, ':')
+		sb.buf = strconv.AppendInt(sb.buf, int64(i), 10)
+		sb.buf = append(sb.buf, ':')
+		sb.buf = strconv.AppendInt(sb.buf, sol, 10)
 		h.Reset()
 		_, _ = h.Write(sb.buf)
 		h.Sum(sb.sum[:0])
 		hex.Encode(sb.hexOut[:], sb.sum[:])
-		challenges[i] = string(sb.hexOut[:])
-	}
-
-	sb.buf = append(sb.buf[:0], salt...)
-	sb.buf = append(sb.buf, '|')
-	for i, ch := range challenges {
+		arenaBuf = append(arenaBuf, sb.hexOut[:]...)
 		if i > 0 {
-			sb.buf = append(sb.buf, ',')
+			signMsg = append(signMsg, ',')
 		}
-		sb.buf = append(sb.buf, ch...)
+		signMsg = append(signMsg, sb.hexOut[:]...)
 	}
-	hmacSHA256Into(h, sb, s.keys.primary, sb.buf)
-	hex.Encode(sb.hexOut[:], sb.sum[:])
-	signature := string(sb.hexOut[:])
 
-	return &IssuedChallenge{
+	s.signPrimaryInto(sb.sum[:0], sb, h, signMsg)
+	hex.Encode(sb.hexOut[:], sb.sum[:])
+	arenaBuf = append(arenaBuf, sb.hexOut[:]...)
+	sb.decodeBuf = arenaBuf
+	sb.b64Src = signMsg
+
+	// Single string allocation for salt + all sub-challenges + signature.
+	arena := string(arenaBuf)
+	salt := arena[:saltLen]
+	sigStart := saltLen + count*sha256.Size*2
+	signature := arena[sigStart:]
+
+	slab := &powV2IssuedSlab{}
+	var challenges []string
+	if count <= len(slab.challenges) {
+		challenges = slab.challenges[:count]
+	} else {
+		challenges = make([]string, count)
+	}
+	for i := 0; i < count; i++ {
+		off := saltLen + i*sha256.Size*2
+		challenges[i] = arena[off : off+sha256.Size*2]
+	}
+
+	slab.issued = IssuedChallenge{
 		ChallengeID: signature,
 		Provider:    ProviderPowV2,
 		ExpiresAt:   expiresAt,
@@ -130,7 +160,8 @@ func (s *Service) issuePowV2(sitekey string, maxNumber int, expiresAt int64) (*I
 			"challenges": challenges,
 			"signature":  signature,
 		},
-	}, nil
+	}
+	return &slab.issued, nil
 }
 
 // VerifyPowV2 verifies a wordyeah-pow-v2 token payload with strict sitekey binding.

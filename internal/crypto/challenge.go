@@ -2,6 +2,7 @@ package crypto
 
 import (
 	"bytes"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -263,12 +264,54 @@ type saltMeta struct {
 
 // Service issues and verifies ALTCHA, Cap.js, and PoW v2 challenges.
 type Service struct {
-	keys *KeyRing
+	keys     *KeyRing
+	hmacPool sync.Pool
 }
 
 // NewService constructs a challenge Service backed by KeyRing.
 func NewService(keys *KeyRing) *Service {
-	return &Service{keys: keys}
+	s := &Service{keys: keys}
+	if keys != nil && len(keys.primary) > 0 {
+		secret := keys.primary
+		s.hmacPool = sync.Pool{
+			New: func() any {
+				return hmac.New(sha256.New, secret)
+			},
+		}
+	}
+	return s
+}
+
+func (s *Service) signPrimaryInto(dst []byte, sb *cryptoScratch, h hash.Hash, msg []byte) {
+	if s.hmacPool.New != nil {
+		mac := s.hmacPool.Get().(hash.Hash)
+		mac.Reset()
+		_, _ = mac.Write(msg)
+		mac.Sum(dst[:0])
+		mac.Reset()
+		s.hmacPool.Put(mac)
+		return
+	}
+	hmacSHA256Into(h, sb, s.keys.primary, msg)
+	copy(dst[:sha256.Size], sb.sum[:])
+}
+
+const upperHexDigits = "0123456789ABCDEF"
+
+// appendQueryEscaped matches url.QueryEscape byte-for-byte with zero allocations.
+func appendQueryEscaped(dst []byte, s string) []byte {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' || c == '~' {
+			dst = append(dst, c)
+		} else if c == ' ' {
+			dst = append(dst, '+')
+		} else {
+			dst = append(dst, '%', upperHexDigits[c>>4], upperHexDigits[c&0x0f])
+		}
+	}
+	return dst
 }
 
 // Issue creates a signed ALTCHA, Cap.js, or PoW v2 challenge.
@@ -326,17 +369,20 @@ func (s *Service) issueAltcha(p IssueParams, expiresAt int64) (*IssuedChallenge,
 	sb.buf = append(sb.buf, "?expires="...)
 	sb.buf = strconv.AppendInt(sb.buf, expiresAt, 10)
 	sb.buf = append(sb.buf, "&sitekey="...)
-	sb.buf = append(sb.buf, url.QueryEscape(p.Sitekey)...)
+	sb.buf = appendQueryEscaped(sb.buf, p.Sitekey)
 	sb.buf = append(sb.buf, "&maxnumber="...)
 	sb.buf = strconv.AppendInt(sb.buf, int64(maxNum), 10)
-	salt := string(sb.buf)
+	saltLen := len(sb.buf)
 
 	solution, err := randomInt64(sb, int64(maxNum))
 	if err != nil {
 		return nil, fmt.Errorf("random solution: %w", err)
 	}
 
+	// Copy salt into arena before appending solution for SHA-256 hashing.
+	arenaBuf := append(sb.decodeBuf[:0], sb.buf[:saltLen]...)
 	sb.buf = strconv.AppendInt(sb.buf, solution, 10)
+
 	h := sha256Pool.Get().(hash.Hash)
 	defer sha256Pool.Put(h)
 
@@ -344,11 +390,18 @@ func (s *Service) issueAltcha(p IssueParams, expiresAt int64) (*IssuedChallenge,
 	_, _ = h.Write(sb.buf)
 	h.Sum(sb.sum[:0])
 	hex.Encode(sb.hexOut[:], sb.sum[:])
-	challengeHash := string(sb.hexOut[:])
+	arenaBuf = append(arenaBuf, sb.hexOut[:]...)
 
-	hmacSHA256Into(h, sb, s.keys.primary, sb.hexOut[:])
+	s.signPrimaryInto(sb.sum[:0], sb, h, sb.hexOut[:])
 	hex.Encode(sb.hexOut[:], sb.sum[:])
-	signature := string(sb.hexOut[:])
+	arenaBuf = append(arenaBuf, sb.hexOut[:]...)
+	sb.decodeBuf = arenaBuf
+
+	// Single string allocation for salt + challengeHash + signature.
+	arena := string(arenaBuf)
+	salt := arena[:saltLen]
+	challengeHash := arena[saltLen : saltLen+sha256.Size*2]
+	signature := arena[saltLen+sha256.Size*2:]
 
 	return &IssuedChallenge{
 		ChallengeID: challengeHash,
@@ -369,24 +422,30 @@ func (s *Service) issueCap(p IssueParams, expiresAt int64) (*IssuedChallenge, er
 	if diff <= 0 {
 		diff = 4
 	}
-	token, err := randomHex(16)
-	if err != nil {
-		return nil, err
-	}
-	salt, err := randomHex(12)
-	if err != nil {
-		return nil, err
-	}
 
 	sb := getScratch()
 	defer putScratch(sb)
 	h := sha256Pool.Get().(hash.Hash)
 	defer sha256Pool.Put(h)
 
-	sb.buf = appendCapSignMessage(sb.buf[:0], token, salt, diff, expiresAt)
-	hmacSHA256Into(h, sb, s.keys.primary, sb.buf)
-	hex.Encode(sb.hexOut[:], sb.sum[:])
-	signature := string(sb.hexOut[:])
+	if _, err := rand.Read(sb.sum[:28]); err != nil {
+		return nil, err
+	}
+	// Layout of arenaBuf: [token(32) | salt(24) | signature(64)] = 120 bytes.
+	var arenaArr [32 + 24 + sha256.Size*2]byte
+	hex.Encode(arenaArr[:32], sb.sum[:16])
+	hex.Encode(arenaArr[32:56], sb.sum[16:28])
+
+	// Sign message: token:salt:difficulty:expiresAt
+	sb.buf = appendCapSignMessageBytes(sb.buf[:0], arenaArr[:32], arenaArr[32:56], diff, expiresAt)
+
+	s.signPrimaryInto(sb.sum[:0], sb, h, sb.buf)
+	hex.Encode(arenaArr[56:], sb.sum[:])
+
+	arena := string(arenaArr[:])
+	token := arena[:32]
+	salt := arena[32:56]
+	signature := arena[56:]
 
 	return &IssuedChallenge{
 		ChallengeID: token,

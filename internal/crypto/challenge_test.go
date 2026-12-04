@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"math"
 	mathrand "math/rand"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -413,5 +414,75 @@ func TestPowV2VarianceReduction(t *testing.T) {
 	}
 	if p99E8 >= p99E1*0.55 {
 		t.Fatalf("expected Erlang-8 P99/mean to be much tighter than K=1: K=8=%.2f K=1=%.2f", p99E8, p99E1)
+	}
+}
+
+func TestAllProvidersRoundTrip(t *testing.T) {
+	// Verify appendQueryEscaped matches url.QueryEscape for all 256 byte values.
+	var allBytes [256]byte
+	for i := 0; i < 256; i++ {
+		allBytes[i] = byte(i)
+	}
+	raw := string(allBytes[:])
+	gotEsc := string(appendQueryEscaped(nil, raw))
+	wantEsc := url.QueryEscape(raw)
+	if gotEsc != wantEsc {
+		t.Fatalf("appendQueryEscaped mismatch vs url.QueryEscape:\ngot:  %q\nwant: %q", gotEsc, wantEsc)
+	}
+
+	kr, err := NewKeyRing("roundtrip-primary-secret-2026", []string{"roundtrip-old-secret"})
+	if err != nil {
+		t.Fatalf("NewKeyRing: %v", err)
+	}
+	svc := NewService(kr)
+	now := time.Unix(1800001000, 0).UTC()
+	sitekey := "sk_rt_demo+1/2"
+
+	// 1. altcha-sha256-v1
+	altIssued, err := svc.Issue(IssueParams{
+		Provider:   ProviderAltcha,
+		Sitekey:    sitekey,
+		MaxNumber:  1000,
+		TTLSeconds: 120,
+		Now:        now,
+	})
+	if err != nil {
+		t.Fatalf("Issue altcha: %v", err)
+	}
+	altTok := solveAltchaForTest(t, altIssued.Challenge)
+	if res := svc.VerifyPayload(altTok, ProviderAltcha, sitekey, now.Add(5*time.Second)); !res.Valid || res.Provider != ProviderAltcha {
+		t.Fatalf("altcha round-trip failed: %+v", res)
+	}
+
+	// 2. cap-sha256-v1
+	capIssued, err := svc.Issue(IssueParams{
+		Provider:   ProviderCap,
+		Sitekey:    sitekey,
+		Difficulty: 2,
+		TTLSeconds: 120,
+		Now:        now,
+	})
+	if err != nil {
+		t.Fatalf("Issue cap: %v", err)
+	}
+	capTok := solveCapForTest(t, capIssued.Challenge)
+	if res := svc.VerifyPayload(capTok, ProviderCap, sitekey, now.Add(5*time.Second)); !res.Valid || res.Provider != ProviderCap {
+		t.Fatalf("cap round-trip failed: %+v", res)
+	}
+
+	// 3. wordyeah-pow-v2
+	powIssued, err := svc.Issue(IssueParams{
+		Provider:   ProviderPowV2,
+		Sitekey:    sitekey,
+		MaxNumber:  2000,
+		TTLSeconds: 120,
+		Now:        now,
+	})
+	if err != nil {
+		t.Fatalf("Issue pow-v2: %v", err)
+	}
+	powTok, _ := solvePowV2ForTest(t, powIssued.Challenge)
+	if res := svc.VerifyPayload(powTok, ProviderPowV2, sitekey, now.Add(5*time.Second)); !res.Valid || res.Provider != ProviderPowV2 {
+		t.Fatalf("pow-v2 round-trip failed: %+v", res)
 	}
 }

@@ -98,7 +98,7 @@ func (r *RedisStore) Consume(ctx context.Context, key string, ttl time.Duration)
 		return false, nil
 	}
 
-	reply, isNil, err := r.exec(ctx, "SET", r.prefix+key, "1", "NX", "EX", strconv.FormatInt(sec, 10))
+	ok, isNil, err := r.execSetNXEX(ctx, key, sec)
 	if err != nil {
 		return false, err
 	}
@@ -107,11 +107,199 @@ func (r *RedisStore) Consume(ctx context.Context, key string, ttl time.Duration)
 		r.l1Record(key, expNano, nowNano)
 		return false, nil
 	}
-	ok := strings.EqualFold(reply, "OK")
 	if ok {
 		r.l1Record(key, expNano, nowNano)
 	}
 	return ok, nil
+}
+
+func (r *RedisStore) execSetNXEX(ctx context.Context, key string, sec int64) (bool, bool, error) {
+	c, fromPool, err := r.getConn(ctx)
+	if err != nil {
+		return false, false, err
+	}
+
+	ok, isNil, err := r.doSetNXEXRoundTrip(ctx, c, key, sec)
+	if err == nil {
+		r.putConn(c)
+		return ok, isNil, nil
+	}
+
+	var protoErr redisProtoError
+	if errors.As(err, &protoErr) {
+		r.putConn(c)
+		return false, false, err
+	}
+
+	// Transport or EOF error: discard the broken connection.
+	_ = c.conn.Close()
+
+	// Transparently redial and retry once if the failed connection came from the idle pool.
+	if fromPool && ctx.Err() == nil {
+		fresh, dialErr := r.dialConn(ctx)
+		if dialErr != nil {
+			<-r.sem
+			return false, false, dialErr
+		}
+		ok, isNil, err = r.doSetNXEXRoundTrip(ctx, fresh, key, sec)
+		if err == nil {
+			r.putConn(fresh)
+			return ok, isNil, nil
+		}
+		if errors.As(err, &protoErr) {
+			r.putConn(fresh)
+			return false, false, err
+		}
+		_ = fresh.conn.Close()
+	}
+
+	<-r.sem
+	return false, false, err
+}
+
+func (r *RedisStore) doSetNXEXRoundTrip(ctx context.Context, c *redisConn, key string, sec int64) (bool, bool, error) {
+	deadline := r.nowFunc().Add(r.timeout)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+		deadline = dl
+	}
+	_ = c.conn.SetDeadline(deadline)
+	if err := writeRESPSetNXEX(c.w, r.prefix, key, sec); err != nil {
+		return false, false, err
+	}
+	if err := c.w.Flush(); err != nil {
+		return false, false, err
+	}
+	return readSetNXEXReply(c.r)
+}
+
+func writeRESPSetNXEX(w *bufio.Writer, prefix, key string, sec int64) error {
+	var numBuf [24]byte
+	var lenBuf [8]byte
+
+	if _, err := w.WriteString("*6\r\n$3\r\nSET\r\n$"); err != nil {
+		return err
+	}
+	if _, err := w.Write(strconv.AppendInt(numBuf[:0], int64(len(prefix)+len(key)), 10)); err != nil {
+		return err
+	}
+	if _, err := w.WriteString("\r\n"); err != nil {
+		return err
+	}
+	if _, err := w.WriteString(prefix); err != nil {
+		return err
+	}
+	if _, err := w.WriteString(key); err != nil {
+		return err
+	}
+	if _, err := w.WriteString("\r\n$1\r\n1\r\n$2\r\nNX\r\n$2\r\nEX\r\n$"); err != nil {
+		return err
+	}
+	secBytes := strconv.AppendInt(numBuf[:0], sec, 10)
+	if _, err := w.Write(strconv.AppendInt(lenBuf[:0], int64(len(secBytes)), 10)); err != nil {
+		return err
+	}
+	if _, err := w.WriteString("\r\n"); err != nil {
+		return err
+	}
+	if _, err := w.Write(secBytes); err != nil {
+		return err
+	}
+	_, err := w.WriteString("\r\n")
+	return err
+}
+
+func readSetNXEXReply(r *bufio.Reader) (bool, bool, error) {
+	line, err := r.ReadSlice('\n')
+	if err != nil {
+		if errors.Is(err, bufio.ErrBufferFull) {
+			rest, err2 := r.ReadString('\n')
+			if err2 != nil {
+				return false, false, err2
+			}
+			full := strings.TrimSuffix(strings.TrimSuffix(string(line)+rest, "\n"), "\r")
+			if len(full) == 0 {
+				return false, false, errors.New("empty resp reply")
+			}
+			if full[0] == '-' {
+				return false, false, redisProtoError(full[1:])
+			}
+			if full[0] == '+' {
+				return strings.EqualFold(full[1:], "OK"), false, nil
+			}
+			return false, false, fmt.Errorf("unsupported resp prefix: %q", full[0])
+		}
+		return false, false, err
+	}
+	if n := len(line); n > 0 && line[n-1] == '\n' {
+		line = line[:n-1]
+	}
+	if n := len(line); n > 0 && line[n-1] == '\r' {
+		line = line[:n-1]
+	}
+	if len(line) == 0 {
+		return false, false, errors.New("empty resp reply")
+	}
+	switch line[0] {
+	case '+':
+		if len(line) == 3 && (line[1] == 'O' || line[1] == 'o') && (line[2] == 'K' || line[2] == 'k') {
+			return true, false, nil
+		}
+		return false, false, nil
+	case '$':
+		if len(line) == 3 && line[1] == '-' && line[2] == '1' {
+			return false, true, nil
+		}
+		n, err := parseRESPIntBytes(line[1:])
+		if err != nil {
+			return false, false, err
+		}
+		if n < 0 {
+			return false, true, nil
+		}
+		if n == 2 {
+			var b [4]byte
+			if _, err := io.ReadFull(r, b[:]); err != nil {
+				return false, false, err
+			}
+			return (b[0] == 'O' || b[0] == 'o') && (b[1] == 'K' || b[1] == 'k'), false, nil
+		}
+		buf := make([]byte, n+2)
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return false, false, err
+		}
+		return false, false, nil
+	case '-':
+		return false, false, redisProtoError(string(line[1:]))
+	default:
+		return false, false, fmt.Errorf("unsupported resp prefix: %q", line[0])
+	}
+}
+
+func parseRESPIntBytes(b []byte) (int, error) {
+	if len(b) == 0 {
+		return 0, errors.New("empty resp integer")
+	}
+	neg := false
+	i := 0
+	if b[0] == '-' {
+		neg = true
+		i = 1
+	}
+	if i >= len(b) {
+		return 0, errors.New("invalid resp integer")
+	}
+	n := 0
+	for ; i < len(b); i++ {
+		c := b[i]
+		if c < '0' || c > '9' {
+			return 0, errors.New("invalid resp integer")
+		}
+		n = n*10 + int(c-'0')
+	}
+	if neg {
+		return -n, nil
+	}
+	return n, nil
 }
 
 func (r *RedisStore) Ping(ctx context.Context) error {
