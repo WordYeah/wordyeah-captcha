@@ -322,3 +322,97 @@ func TestServerUsageAggregatorIntegration(t *testing.T) {
 		t.Fatalf("unexpected usage counts: %+v", b)
 	}
 }
+
+func TestServerUsageAggregatorAvgSolveMs(t *testing.T) {
+	srv, ms := newTestServer(t, "hmac-solve-ms-test", nil)
+	defer ms.Close()
+
+	issueTime := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	verifyTime := issueTime.Add(1850 * time.Millisecond)
+	curTime := issueTime
+	srv.nowFunc = func() time.Time { return curTime }
+
+	var (
+		mu      sync.Mutex
+		batches []controlplane.UsageBatch
+	)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var b controlplane.UsageBatch
+		_ = json.Unmarshal(raw, &b)
+		mu.Lock()
+		batches = append(batches, b)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	agg := controlplane.NewUsageAggregator(config.ControlPlaneConfig{
+		URL:        ts.URL,
+		Token:      "tok",
+		HMACSecret: "sec",
+		NodeID:     "captcha.wenpai.net",
+		Region:     "cn",
+	})
+	srv.SetUsageRecorder(agg)
+
+	// 1. Issue at T0, verify at T0+1850ms without explicit solve_ms -> elapsed_ms fallback = 1850ms.
+	issueReq := httptest.NewRequest(http.MethodPost, "/v1/public/challenge/issue", strings.NewReader(`{"sitekey":"wy_altcha"}`))
+	issueReq.RemoteAddr = "127.0.0.1:12345"
+	issueReq.Header.Set("Origin", "https://example.com")
+	issueRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(issueRec, issueReq)
+	if issueRec.Code != http.StatusOK {
+		t.Fatalf("issue 1 failed: %d", issueRec.Code)
+	}
+	var issued1 map[string]any
+	_ = json.Unmarshal(issueRec.Body.Bytes(), &issued1)
+	tok1 := solveAltchaChallenge(t, issued1["challenge"].(map[string]any))
+
+	curTime = verifyTime
+	form1 := url.Values{}
+	form1.Set("secret", "sec_altcha")
+	form1.Set("response", tok1)
+	verReq1 := httptest.NewRequest(http.MethodPost, "/v1/siteverify", strings.NewReader(form1.Encode()))
+	verReq1.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	verRec1 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(verRec1, verReq1)
+	if verRec1.Code != http.StatusOK {
+		t.Fatalf("verify 1 failed: %d", verRec1.Code)
+	}
+
+	// 2. Issue & verify with explicit solve_ms=2150 -> average = (1850 + 2150) / 2 = 2000ms.
+	issueReq2 := httptest.NewRequest(http.MethodPost, "/v1/public/challenge/issue", strings.NewReader(`{"sitekey":"wy_altcha"}`))
+	issueReq2.RemoteAddr = "127.0.0.1:12346"
+	issueReq2.Header.Set("Origin", "https://example.com")
+	issueRec2 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(issueRec2, issueReq2)
+	if issueRec2.Code != http.StatusOK {
+		t.Fatalf("issue 2 failed: %d", issueRec2.Code)
+	}
+	var issued2 map[string]any
+	_ = json.Unmarshal(issueRec2.Body.Bytes(), &issued2)
+	tok2 := solveAltchaChallenge(t, issued2["challenge"].(map[string]any))
+
+	verReq2 := httptest.NewRequest(http.MethodPost, "/v1/siteverify", strings.NewReader(`{"secret":"sec_altcha","response":"`+tok2+`","solve_ms":2150}`))
+	verReq2.Header.Set("Content-Type", "application/json")
+	verRec2 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(verRec2, verReq2)
+	if verRec2.Code != http.StatusOK {
+		t.Fatalf("verify 2 failed: %d", verRec2.Code)
+	}
+
+	if err := agg.FlushOnce(context.Background()); err != nil {
+		t.Fatalf("FlushOnce: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(batches) != 1 || len(batches[0].Buckets) != 1 {
+		t.Fatalf("expected 1 batch with 1 bucket, got %+v", batches)
+	}
+	b := batches[0].Buckets[0]
+	if b.Verified != 2 || b.AvgSolveMs != 2000 {
+		t.Fatalf("expected verified=2 avg_solve_ms=2000, got %+v", b)
+	}
+}

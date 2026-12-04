@@ -22,6 +22,7 @@ const (
 	defaultUsageMaxRetries  = 3
 	defaultUsageBackoff     = 200 * time.Millisecond
 	defaultUsageFlushPeriod = 30 * time.Second
+	maxSolveMs              = int64(60000)
 )
 
 // UsageBucket holds integer-only minute-aggregated counts for a single sitekey.
@@ -35,13 +36,19 @@ type UsageBucket struct {
 	Degraded    int64  `json:"degraded"`
 	RateLimited int64  `json:"rate_limited"`
 	Escalated   int64  `json:"escalated"`
+	AvgSolveMs  int64  `json:"avg_solve_ms,omitempty"`
 }
 
 // UsageBatch matches the POST /internal/v1/usage/batch wire contract.
+// When Buckets is empty, the payload acts as a signed liveness heartbeat.
 type UsageBatch struct {
-	NodeID  string        `json:"node_id"`
-	SentAt  string        `json:"sent_at"`
-	Buckets []UsageBucket `json:"buckets"`
+	NodeID           string        `json:"node_id"`
+	Region           string        `json:"region,omitempty"`
+	Version          string        `json:"version,omitempty"`
+	UptimeSeconds    int64         `json:"uptime_seconds,omitempty"`
+	SnapshotRevision int64         `json:"snapshot_revision,omitempty"`
+	SentAt           string        `json:"sent_at"`
+	Buckets          []UsageBucket `json:"buckets"`
 }
 
 type usageKey struct {
@@ -50,16 +57,19 @@ type usageKey struct {
 }
 
 type atomicBucket struct {
-	issued      atomic.Int64
-	verified    atomic.Int64
-	rejected    atomic.Int64
-	degraded    atomic.Int64
-	rateLimited atomic.Int64
-	escalated   atomic.Int64
+	issued       atomic.Int64
+	verified     atomic.Int64
+	rejected     atomic.Int64
+	degraded     atomic.Int64
+	rateLimited  atomic.Int64
+	escalated    atomic.Int64
+	solveMsSum   atomic.Int64
+	solveMsCount atomic.Int64
 }
 
 // UsageAggregator accumulates minute-level integer metrics per sitekey in memory
-// and flushes signed batches to the control plane with bounded retries and memory cap.
+// and flushes signed batches (or empty-bucket heartbeats during idle periods)
+// to the control plane with bounded retries and memory cap.
 type UsageAggregator struct {
 	cfg           config.ControlPlaneConfig
 	client        *http.Client
@@ -68,6 +78,12 @@ type UsageAggregator struct {
 	maxRetries    int
 	retryBackoff  time.Duration
 	nowFunc       func() time.Time
+	startedAt     time.Time
+
+	metaMu     sync.RWMutex
+	region     string
+	version    string
+	revisionFn func() int64
 
 	mu      sync.RWMutex
 	buckets map[usageKey]*atomicBucket
@@ -79,6 +95,7 @@ func NewUsageAggregator(cfg config.ControlPlaneConfig) *UsageAggregator {
 	if d, err := cfg.SyncDuration(); err == nil && d > 0 {
 		flushInterval = d
 	}
+	now := time.Now().UTC()
 	return &UsageAggregator{
 		cfg:           cfg,
 		client:        &http.Client{Timeout: defaultHTTPTimeout},
@@ -87,8 +104,29 @@ func NewUsageAggregator(cfg config.ControlPlaneConfig) *UsageAggregator {
 		maxRetries:    defaultUsageMaxRetries,
 		retryBackoff:  defaultUsageBackoff,
 		nowFunc:       func() time.Time { return time.Now().UTC() },
+		startedAt:     now,
+		region:        strings.TrimSpace(cfg.Region),
 		buckets:       make(map[usageKey]*atomicBucket),
 	}
+}
+
+// SetNodeMeta configures optional region and version metadata included in usage/heartbeat batches.
+func (u *UsageAggregator) SetNodeMeta(region, version string) {
+	u.metaMu.Lock()
+	defer u.metaMu.Unlock()
+	if trimmed := strings.TrimSpace(region); trimmed != "" {
+		u.region = trimmed
+	}
+	if trimmed := strings.TrimSpace(version); trimmed != "" {
+		u.version = trimmed
+	}
+}
+
+// SetRevisionProvider attaches a callback returning the currently applied snapshot revision.
+func (u *UsageAggregator) SetRevisionProvider(fn func() int64) {
+	u.metaMu.Lock()
+	defer u.metaMu.Unlock()
+	u.revisionFn = fn
 }
 
 // RecordIssued increments the issued counter for (sitekey, minute_utc).
@@ -102,6 +140,17 @@ func (u *UsageAggregator) RecordIssued(sitekey string, now time.Time) {
 func (u *UsageAggregator) RecordVerified(sitekey string, now time.Time) {
 	if b := u.getOrCreate(sitekey, now); b != nil {
 		b.verified.Add(1)
+	}
+}
+
+// RecordVerifiedWithSolveMs increments the verified counter and accumulates
+// solve duration (clamped to [0, 60000] ms) for (sitekey, minute_utc).
+func (u *UsageAggregator) RecordVerifiedWithSolveMs(sitekey string, now time.Time, solveMs int64) {
+	if b := u.getOrCreate(sitekey, now); b != nil {
+		b.verified.Add(1)
+		clamped := clampSolveMs(solveMs)
+		b.solveMsSum.Add(clamped)
+		b.solveMsCount.Add(1)
 	}
 }
 
@@ -171,21 +220,46 @@ func (u *UsageAggregator) getOrCreate(sitekey string, now time.Time) *atomicBuck
 }
 
 // FlushOnce drains buffered minute buckets and posts them to /internal/v1/usage/batch.
+// Even when no buckets are buffered (idle period), a signed empty-bucket heartbeat is
+// posted so the control plane keeps the node marked online.
 // On failure after bounded retries, unsent counts are merged back within maxBuckets.
 func (u *UsageAggregator) FlushOnce(ctx context.Context) error {
 	drained := u.drainBuckets()
-	if len(drained) == 0 {
-		return nil
+	if drained == nil {
+		drained = make([]UsageBucket, 0)
+	}
+
+	now := u.nowFunc().UTC()
+	uptimeSec := int64(now.Sub(u.startedAt).Seconds())
+	if uptimeSec < 0 {
+		uptimeSec = 0
+	}
+
+	u.metaMu.RLock()
+	region := u.region
+	version := u.version
+	revFn := u.revisionFn
+	u.metaMu.RUnlock()
+
+	var snapshotRev int64
+	if revFn != nil {
+		snapshotRev = revFn()
 	}
 
 	batch := UsageBatch{
-		NodeID:  u.cfg.NodeID,
-		SentAt:  u.nowFunc().UTC().Format(time.RFC3339),
-		Buckets: drained,
+		NodeID:           u.cfg.NodeID,
+		Region:           region,
+		Version:          version,
+		UptimeSeconds:    uptimeSec,
+		SnapshotRevision: snapshotRev,
+		SentAt:           now.Format(time.RFC3339),
+		Buckets:          drained,
 	}
 	payload, err := json.Marshal(batch)
 	if err != nil {
-		u.requeue(drained)
+		if len(drained) > 0 {
+			u.requeue(drained)
+		}
 		return fmt.Errorf("marshal usage batch: %w", err)
 	}
 
@@ -203,7 +277,9 @@ func (u *UsageAggregator) FlushOnce(ctx context.Context) error {
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				u.requeue(drained)
+				if len(drained) > 0 {
+					u.requeue(drained)
+				}
 				return ctx.Err()
 			case <-timer.C:
 			}
@@ -215,7 +291,9 @@ func (u *UsageAggregator) FlushOnce(ctx context.Context) error {
 		}
 	}
 
-	u.requeue(drained)
+	if len(drained) > 0 {
+		u.requeue(drained)
+	}
 	return lastErr
 }
 
@@ -249,6 +327,9 @@ func (u *UsageAggregator) postBatch(ctx context.Context, endpoint string, payloa
 	if u.cfg.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+u.cfg.Token)
 	}
+	if u.cfg.NodeID != "" {
+		req.Header.Set("X-WordYeah-Node-ID", u.cfg.NodeID)
+	}
 	if u.cfg.HMACSecret != "" {
 		req.Header.Set(SignatureHeader, SignPayload(u.cfg.HMACSecret, payload))
 	}
@@ -278,6 +359,10 @@ func (u *UsageAggregator) drainBuckets() []UsageBucket {
 
 	out := make([]UsageBucket, 0, len(old))
 	for k, c := range old {
+		var avgSolveMs int64
+		if cnt := c.solveMsCount.Load(); cnt > 0 {
+			avgSolveMs = c.solveMsSum.Load() / cnt
+		}
 		b := UsageBucket{
 			Sitekey:     k.sitekey,
 			MinuteUTC:   time.Unix(k.minuteUnix, 0).UTC().Format(time.RFC3339),
@@ -287,6 +372,7 @@ func (u *UsageAggregator) drainBuckets() []UsageBucket {
 			Degraded:    c.degraded.Load(),
 			RateLimited: c.rateLimited.Load(),
 			Escalated:   c.escalated.Load(),
+			AvgSolveMs:  avgSolveMs,
 		}
 		if b.Issued == 0 && b.Verified == 0 && b.Rejected == 0 &&
 			b.Degraded == 0 && b.RateLimited == 0 && b.Escalated == 0 {
@@ -330,6 +416,10 @@ func (u *UsageAggregator) requeue(failed []UsageBucket) {
 		c.degraded.Add(b.Degraded)
 		c.rateLimited.Add(b.RateLimited)
 		c.escalated.Add(b.Escalated)
+		if b.AvgSolveMs > 0 && b.Verified > 0 {
+			c.solveMsSum.Add(b.AvgSolveMs * b.Verified)
+			c.solveMsCount.Add(b.Verified)
+		}
 	}
 }
 
@@ -353,4 +443,14 @@ func (u *UsageAggregator) evictOldestLocked(count int) {
 	for i := 0; i < count; i++ {
 		delete(u.buckets, keys[i])
 	}
+}
+
+func clampSolveMs(ms int64) int64 {
+	if ms < 0 {
+		return 0
+	}
+	if ms > maxSolveMs {
+		return maxSolveMs
+	}
+	return ms
 }

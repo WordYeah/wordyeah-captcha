@@ -118,9 +118,71 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 
 	s.metrics.IncVerified()
 	if rec := s.getUsage(); rec != nil {
-		rec.RecordVerified(sk.Sitekey, now)
+		solveMs := resolveSolveMs(res, body, sk.TTLSeconds, now)
+		rec.RecordVerifiedWithSolveMs(sk.Sitekey, now, solveMs)
 	}
 	writeJSON(w, http.StatusOK, buildVerifyResponse(true, "verified", res.ChallengeID, res.Provider, sk.PrimaryHostname, now, nil))
+}
+
+func resolveSolveMs(res wycrypto.VerifyResult, body map[string]any, ttlSeconds int, now time.Time) int64 {
+	if res.SolveMs > 0 {
+		return clampSolveMs(res.SolveMs)
+	}
+	for _, key := range []string{"solve_ms", "elapsed_ms", "took"} {
+		if v, ok := mapInt64(body, key); ok && v > 0 {
+			return clampSolveMs(v)
+		}
+	}
+	if res.ExpiresAt > 0 {
+		if ttlSeconds <= 0 {
+			ttlSeconds = 300
+		}
+		issuedAt := time.Unix(res.ExpiresAt, 0).UTC().Add(-time.Duration(ttlSeconds) * time.Second)
+		return clampSolveMs(now.UTC().Sub(issuedAt).Milliseconds())
+	}
+	return 0
+}
+
+func clampSolveMs(ms int64) int64 {
+	const maxSolveMs int64 = 60000
+	if ms < 0 {
+		return 0
+	}
+	if ms > maxSolveMs {
+		return maxSolveMs
+	}
+	return ms
+}
+
+func mapInt64(m map[string]any, key string) (int64, bool) {
+	if m == nil {
+		return 0, false
+	}
+	v, ok := m[key]
+	if !ok || v == nil {
+		return 0, false
+	}
+	switch n := v.(type) {
+	case json.Number:
+		if i, err := n.Int64(); err == nil {
+			return i, true
+		}
+		if f, err := n.Float64(); err == nil {
+			return int64(f), true
+		}
+	case float64:
+		return int64(n), true
+	case int64:
+		return n, true
+	case int:
+		return int64(n), true
+	case string:
+		var parsed int64
+		if err := json.Unmarshal([]byte(strings.TrimSpace(n)), &parsed); err == nil {
+			return parsed, true
+		}
+	}
+	return 0, false
 }
 
 func (s *Server) verifySecret(secret, sitekeyOpt string, now time.Time) (config.SitekeyConfig, bool) {

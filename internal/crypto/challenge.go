@@ -43,6 +43,7 @@ type VerifyResult struct {
 	Provider    string
 	ReplayKey   string
 	ExpiresAt   int64
+	SolveMs     int64
 }
 
 // Service issues and verifies ALTCHA and Cap.js PoW challenges.
@@ -216,6 +217,7 @@ func (s *Service) verifyAltcha(m map[string]any, expectedSitekey string, now tim
 	res.Valid = true
 	res.Reason = "verified"
 	res.ExpiresAt = expiresAt
+	res.SolveMs = extractPayloadSolveMs(m)
 	res.ReplayKey = "altcha:" + challenge + ":" + signature
 	return res
 }
@@ -259,8 +261,18 @@ func (s *Service) verifyCap(m map[string]any, now time.Time) VerifyResult {
 	res.Valid = true
 	res.Reason = "verified"
 	res.ExpiresAt = expiresAt
+	res.SolveMs = extractPayloadSolveMs(m)
 	res.ReplayKey = "cap:" + token + ":" + signature
 	return res
+}
+
+func extractPayloadSolveMs(m map[string]any) int64 {
+	for _, key := range []string{"took", "solve_ms", "elapsed_ms"} {
+		if v, ok := getInt64(m, key); ok && v > 0 {
+			return v
+		}
+	}
+	return 0
 }
 
 func capSignMessage(token, salt string, difficulty int, expiresAt int64) string {

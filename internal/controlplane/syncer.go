@@ -76,6 +76,9 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 	if s.cfg.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+s.cfg.Token)
 	}
+	if s.cfg.NodeID != "" {
+		req.Header.Set("X-WordYeah-Node-ID", s.cfg.NodeID)
+	}
 	if etag := s.getETag(); etag != "" {
 		req.Header.Set("If-None-Match", etag)
 	}
