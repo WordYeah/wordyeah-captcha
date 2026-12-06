@@ -2897,3 +2897,294 @@ func TestW3CTraceparentValidationEchoAndInjectionDefense(t *testing.T) {
 		}
 	}
 }
+
+func solveAltchaWithSignals(t *testing.T, ch map[string]any, signals map[string]any) string {
+	t.Helper()
+	salt := ch["salt"].(string)
+	target := ch["challenge"].(string)
+	maxNum := int(ch["maxnumber"].(float64))
+	for n := 0; n <= maxNum; n++ {
+		if testSHA256Hex(salt+strconv.Itoa(n)) == target {
+			payload := map[string]any{
+				"algorithm": ch["algorithm"],
+				"challenge": target,
+				"number":    n,
+				"salt":      salt,
+				"signature": ch["signature"],
+			}
+			if signals != nil {
+				payload["signals"] = signals
+			}
+			b, _ := json.Marshal(payload)
+			return base64.StdEncoding.EncodeToString(b)
+		}
+	}
+	t.Fatalf("could not solve altcha with signals")
+	return ""
+}
+
+func TestMicroSignalsSiteverifyIntegrationAndSoftSubnetFeedback(t *testing.T) {
+	srv, ms := newTestServer(t, "test-hmac-microsignals", nil)
+	defer ms.Close()
+
+	fixedNow := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	srv.nowFunc = func() time.Time { return fixedNow }
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+
+	rt, err := controlplane.BuildRuntimeState(controlplane.SnapshotPayload{
+		SchemaVersion: 1,
+		Revision:      1,
+		AgentPublicKeys: []agentpass.PublicKeyEntry{
+			{
+				KeyID:           "msig-agent-k1",
+				PublicKey:       base64.RawURLEncoding.EncodeToString(pub),
+				AgentID:         "agt_msig",
+				AllowedSitekeys: []string{"wy_msig"},
+				QPSLimit:        100,
+			},
+		},
+		Sitekeys: []config.SitekeyConfig{
+			{
+				Sitekey:            "wy_msig",
+				Secret:             "sec_msig",
+				Provider:           wycrypto.ProviderAltcha,
+				AllowedOrigins:     []string{"https://example.com"},
+				MaxNumber:          600,
+				Difficulty:         4,
+				TTLSeconds:         120,
+				RateLimitPerMinute: 120,
+				AgentPolicy:        config.AgentPolicyAllowVerified,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildRuntimeState: %v", err)
+	}
+	srv.SetRuntimeState(rt)
+
+	issueChallenge := func() map[string]any {
+		req := httptest.NewRequest(http.MethodPost, "/v1/public/challenge/issue", strings.NewReader(`{"sitekey":"wy_msig"}`))
+		req.RemoteAddr = "127.0.0.1:42000"
+		req.Header.Set("Origin", "https://example.com")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("issue status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode issue: %v", err)
+		}
+		return out["challenge"].(map[string]any)
+	}
+
+	// 0. Zero-allocation check on extractTokenMicroSignals for both legacy and micro-signal tokens.
+	{
+		ch := issueChallenge()
+		legacyTok := solveAltchaWithSignals(t, ch, nil)
+		sigTok := solveAltchaWithSignals(t, ch, map[string]any{
+			"dwell_ms":   520,
+			"interacted": true,
+			"webdriver":  false,
+			"hidden":     false,
+		})
+		// Warm up scratch pool once; under -race Go's race detector may instrument up to 1 alloc.
+		_ = extractTokenMicroSignals(legacyTok)
+		_ = extractTokenMicroSignals(sigTok)
+		allocsLegacy := testing.AllocsPerRun(200, func() {
+			if s := extractTokenMicroSignals(legacyTok); s.Present {
+				t.Fatal("expected Present=false")
+			}
+		})
+		allocsPresent := testing.AllocsPerRun(200, func() {
+			if s := extractTokenMicroSignals(sigTok); !s.Present || s.DwellMs != 520 {
+				t.Fatal("expected Present=true DwellMs=520")
+			}
+		})
+		if allocsLegacy > 1 || allocsPresent > 1 {
+			t.Fatalf("expected <=1 allocs/op on extractTokenMicroSignals, got legacy=%v present=%v", allocsLegacy, allocsPresent)
+		}
+	}
+
+	// 1. Legacy client without signals: 100% backward compatible, omits behavior_risk & behavior_flags.
+	{
+		tok := solveAltchaWithSignals(t, issueChallenge(), nil)
+		body, _ := json.Marshal(map[string]any{
+			"secret":   "sec_msig",
+			"response": tok,
+			"remoteip": "198.51.100.10",
+			"solve_ms": 55,
+		})
+		req := httptest.NewRequest(http.MethodPost, "/v1/siteverify", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("legacy verify status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		rawBody := rec.Body.String()
+		if strings.Contains(rawBody, "behavior_risk") || strings.Contains(rawBody, "behavior_flags") {
+			t.Fatalf("legacy verify must omit behavior_risk and behavior_flags: %s", rawBody)
+		}
+		var vr verifyResponse
+		_ = json.Unmarshal(rec.Body.Bytes(), &vr)
+		if !vr.Success || vr.PrincipalType != "human" {
+			t.Fatalf("unexpected legacy verifyResponse: %+v", vr)
+		}
+	}
+
+	// 2. Normal human with embedded token signals (low): omits behavior_risk & behavior_flags, zero subnet boost.
+	{
+		tok := solveAltchaWithSignals(t, issueChallenge(), map[string]any{
+			"dwell_ms":   780,
+			"interacted": true,
+			"webdriver":  false,
+			"hidden":     false,
+		})
+		body, _ := json.Marshal(map[string]any{
+			"secret":   "sec_msig",
+			"response": tok,
+			"remoteip": "198.51.101.22",
+			"solve_ms": 60,
+		})
+		req := httptest.NewRequest(http.MethodPost, "/v1/siteverify", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		rawBody := rec.Body.String()
+		if strings.Contains(rawBody, "behavior_risk") || strings.Contains(rawBody, "behavior_flags") {
+			t.Fatalf("normal human low risk must omit behavior_risk and behavior_flags: %s", rawBody)
+		}
+		if got := srv.FeedbackStore().RiskBoost(parseRemotePeerAddr("198.51.101.99:1234"), fixedNow); got != 0 {
+			t.Fatalf("normal human must not trigger subnet boost, got %d", got)
+		}
+	}
+
+	// 3. Headless automation (webdriver:true in token): Success=true (no false block), behavior_risk="elevated",
+	//    and injects +15 soft boost into masked /24 subnet so subsequent /issue escalates difficulty.
+	{
+		tok := solveAltchaWithSignals(t, issueChallenge(), map[string]any{
+			"dwell_ms":   420,
+			"interacted": true,
+			"webdriver":  true,
+			"hidden":     false,
+		})
+		body, _ := json.Marshal(map[string]any{
+			"secret":   "sec_msig",
+			"response": tok,
+			"remoteip": "203.0.113.44",
+			"solve_ms": 50,
+		})
+		req := httptest.NewRequest(http.MethodPost, "/v1/siteverify", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		var vr verifyResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &vr); err != nil {
+			t.Fatalf("decode webdriver verify: %v", err)
+		}
+		if !vr.Success || vr.BehaviorRisk != adaptive.SignalLevelElevated || !reflect.DeepEqual(vr.BehaviorFlags, []string{adaptive.FlagAutomationWebdriver}) {
+			t.Fatalf("unexpected webdriver verifyResponse: %+v", vr)
+		}
+		// Masked /24 sibling receives +15 boost for 10m; expires at +10m1s.
+		sibIP := parseRemotePeerAddr("203.0.113.200:5000")
+		if got := srv.FeedbackStore().RiskBoost(sibIP, fixedNow); got != 15 {
+			t.Fatalf("expected /24 subnet boost=15 after webdriver signal, got %d", got)
+		}
+		if got := srv.FeedbackStore().RiskBoost(sibIP, fixedNow.Add(10*time.Minute+time.Second)); got != 0 {
+			t.Fatalf("expected 10m soft boost to expire at +10m1s, got %d", got)
+		}
+
+		// Verify Auto-Pilot / passive risk soft escalation on next /issue from sibling in 203.0.113.0/24
+		// (browser-like UA missing Accept-Language = +20, plus +15 subnet boost = 35 -> elevated tier!).
+		nextIssue := httptest.NewRequest(http.MethodPost, "/v1/public/challenge/issue", strings.NewReader(`{"sitekey":"wy_msig"}`))
+		nextIssue.RemoteAddr = "203.0.113.200:51000"
+		nextIssue.Header.Set("Origin", "https://example.com")
+		nextIssue.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
+		nextIssue.Header.Set("Accept", "application/json")
+		nextRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(nextRec, nextIssue)
+		if gotTier := nextRec.Header().Get(adaptive.HeaderRiskTier); gotTier != string(adaptive.RiskTierElevated) {
+			t.Fatalf("expected sibling /24 request to auto-escalate to elevated tier, got %q", gotTier)
+		}
+	}
+
+	// 4. Request-body signals: webdriver + instant_no_interaction + solveAnomaly -> behavior_risk="high" & IPv6 masked boost.
+	{
+		tok := solveAltchaWithSignals(t, issueChallenge(), nil)
+		body, _ := json.Marshal(map[string]any{
+			"secret":   "sec_msig",
+			"response": tok,
+			"remoteip": "2001:db8:cafe:1234::beef",
+			"solve_ms": 3,
+			"signals": map[string]any{
+				"dwell_ms":   15,
+				"interacted": false,
+				"webdriver":  true,
+				"hidden":     false,
+			},
+		})
+		req := httptest.NewRequest(http.MethodPost, "/v1/siteverify", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		var vr verifyResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &vr); err != nil {
+			t.Fatalf("decode high risk verify: %v", err)
+		}
+		wantFlags := []string{
+			adaptive.FlagAutomationWebdriver,
+			adaptive.FlagInstantNoInteraction,
+			adaptive.FlagSolveTimeAnomaly,
+		}
+		if !vr.Success || !vr.SolveAnomaly || vr.BehaviorRisk != adaptive.SignalLevelHigh || !reflect.DeepEqual(vr.BehaviorFlags, wantFlags) {
+			t.Fatalf("unexpected high-risk verifyResponse: %+v", vr)
+		}
+		sibV6 := parseRemotePeerAddr("[2001:db8:cafe:1234::1]:443")
+		if got := srv.FeedbackStore().RiskBoost(sibV6, fixedNow); got != 15 {
+			t.Fatalf("expected IPv6 subnet boost=15 (not double-counted), got %d", got)
+		}
+	}
+
+	// 5. Verified AI Agent fast path ignores behavioral micro-signals completely.
+	{
+		passport, err := agentpass.SignPassport(priv, agentpass.PassportClaims{
+			Version:         1,
+			KeyID:           "msig-agent-k1",
+			JTI:             "jti_msig_1",
+			AgentID:         "agt_msig",
+			AllowedSitekeys: []string{"wy_msig"},
+			IssuedAt:        fixedNow.Add(-5 * time.Second).Unix(),
+			ExpiresAt:       fixedNow.Add(5 * time.Minute).Unix(),
+		})
+		if err != nil {
+			t.Fatalf("SignPassport: %v", err)
+		}
+		body, _ := json.Marshal(map[string]any{
+			"secret":   "sec_msig",
+			"remoteip": "198.51.102.77",
+			"signals": map[string]any{
+				"dwell_ms":   0,
+				"interacted": false,
+				"webdriver":  true,
+				"hidden":     true,
+			},
+		})
+		req := httptest.NewRequest(http.MethodPost, "/v1/siteverify", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(agentpass.HeaderAgentPass, passport)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		rawBody := rec.Body.String()
+		if strings.Contains(rawBody, "behavior_risk") || strings.Contains(rawBody, "behavior_flags") {
+			t.Fatalf("authenticated AI Agent must bypass micro-signals: %s", rawBody)
+		}
+		if got := srv.FeedbackStore().RiskBoost(parseRemotePeerAddr("198.51.102.1:80"), fixedNow); got != 0 {
+			t.Fatalf("authenticated AI Agent must not boost subnet, got %d", got)
+		}
+	}
+}

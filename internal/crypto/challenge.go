@@ -1158,6 +1158,13 @@ func scanFlexIntArrayInto(sb *cryptoScratch, b []byte, i int, dst *[powV2MaxAllo
 }
 
 func skipSimpleJSONValue(sb *cryptoScratch, b []byte, i int) (int, error) {
+	return skipJSONValueDepth(sb, b, i, 0)
+}
+
+func skipJSONValueDepth(sb *cryptoScratch, b []byte, i int, depth int) (int, error) {
+	if depth > 8 {
+		return i, errUseFallback
+	}
 	if i >= len(b) {
 		return i, errMalformedJSON
 	}
@@ -1183,8 +1190,65 @@ func skipSimpleJSONValue(sb *cryptoScratch, b []byte, i int) (int, error) {
 			return i + 4, nil
 		}
 		return i, errMalformedJSON
-	case '{', '[':
-		return i, errUseFallback
+	case '{':
+		i = skipWS(b, i+1)
+		if i < len(b) && b[i] == '}' {
+			return i + 1, nil
+		}
+		for {
+			_, next, err := scanJSONString(sb, b, i)
+			if err != nil {
+				return next, err
+			}
+			i = skipWS(b, next)
+			if i >= len(b) || b[i] != ':' {
+				return i, errMalformedJSON
+			}
+			i = skipWS(b, i+1)
+			end, err := skipJSONValueDepth(sb, b, i, depth+1)
+			if err != nil {
+				return end, err
+			}
+			i = skipWS(b, end)
+			if i >= len(b) {
+				return i, errMalformedJSON
+			}
+			if b[i] == '}' {
+				return i + 1, nil
+			}
+			if b[i] != ',' {
+				return i, errMalformedJSON
+			}
+			i = skipWS(b, i+1)
+			if i >= len(b) || b[i] == '}' {
+				return i, errMalformedJSON
+			}
+		}
+	case '[':
+		i = skipWS(b, i+1)
+		if i < len(b) && b[i] == ']' {
+			return i + 1, nil
+		}
+		for {
+			end, err := skipJSONValueDepth(sb, b, i, depth+1)
+			if err != nil {
+				return end, err
+			}
+			i = skipWS(b, end)
+			if i >= len(b) {
+				return i, errMalformedJSON
+			}
+			if b[i] == ']' {
+				return i + 1, nil
+			}
+			if b[i] != ',' {
+				return i, errMalformedJSON
+			}
+			i = skipWS(b, i+1)
+			if i >= len(b) || b[i] == ']' {
+				return i, errMalformedJSON
+			}
+		}
 	default:
 		return i, errMalformedJSON
 	}

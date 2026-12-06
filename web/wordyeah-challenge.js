@@ -101,7 +101,7 @@
     }
   }
 
-  async function core(c, ms, yieldFn) {
+  async function core(c, ms, yieldFn, sig) {
     var cs = typeof crypto !== "undefined" && crypto && crypto.subtle;
     if (!cs) throw { code: "webcrypto_unavailable" };
     var te = new TextEncoder();
@@ -129,19 +129,17 @@
       }
       var h = await sha(isCap ? tk + ":" + sl + ":" + i : sl + i);
       if (isCap ? h.indexOf(pf) === 0 : h === tg) {
-        return btoa(
-          JSON.stringify(
-            isCap
-              ? { token: tk, salt: sl, difficulty: df, expires_at: +c.expires_at, signature: sg, nonce: i }
-              : { algorithm: "SHA-256", challenge: tg, number: i, salt: sl, signature: sg }
-          )
-        );
+        var out = isCap
+          ? { token: tk, salt: sl, difficulty: df, expires_at: +c.expires_at, signature: sg, nonce: i }
+          : { algorithm: "SHA-256", challenge: tg, number: i, salt: sl, signature: sg };
+        if (sig) out.signals = sig;
+        return btoa(JSON.stringify(out));
       }
     }
     throw { code: "unsolved" };
   }
 
-  function solveInWorker(c, ms) {
+  function solveInWorker(c, ms, sig) {
     if (!(g.Worker && g.Blob && g.URL && g.URL.createObjectURL)) {
       return Promise.reject(1);
     }
@@ -161,7 +159,7 @@
         }
       }
       try {
-        var body = "onmessage=async function(e){try{postMessage([await(" + core.toString() + ")(e.data[0],e.data[1])])}catch(k){postMessage([0,k&&k.code?k:1])}}";
+        var body = "onmessage=async function(e){try{postMessage([await(" + core.toString() + ")(e.data[0],e.data[1],0,e.data[2])])}catch(k){postMessage([0,k&&k.code?k:1])}}";
         url = g.URL.createObjectURL(new g.Blob([body], { type: "application/javascript" }));
         worker = new g.Worker(url);
         timer = setTimeout(function () {
@@ -177,7 +175,7 @@
           cleanup();
           reject(1);
         };
-        worker.postMessage([c, ms]);
+        worker.postMessage([c, ms, sig]);
       } catch (_) {
         cleanup();
         reject(1);
@@ -189,22 +187,22 @@
     return !!(c && (c.provider === "wordyeah-pow-v2" || (c.version === 2 && Array.isArray(c.challenges))));
   }
 
-  function encodeV2(c, solutions) {
+  function encodeV2(c, solutions, sig) {
     var chs = c.challenges || [];
     var cnt = +c.count || chs.length;
     var sm = +c.submax || 50000;
-    return btoa(
-      JSON.stringify({
-        algorithm: c.algorithm || "SHA-256",
-        version: 2,
-        salt: c.salt || "",
-        count: cnt,
-        submax: sm,
-        challenges: chs,
-        solutions: solutions,
-        signature: String(c.signature || "")
-      })
-    );
+    var out = {
+      algorithm: c.algorithm || "SHA-256",
+      version: 2,
+      salt: c.salt || "",
+      count: cnt,
+      submax: sm,
+      challenges: chs,
+      solutions: solutions,
+      signature: String(c.signature || "")
+    };
+    if (sig) out.signals = sig;
+    return btoa(JSON.stringify(out));
   }
 
   async function solveSubV2(idx, salt, target, submax, endMs, yieldFn) {
@@ -227,7 +225,7 @@
     throw { code: "unsolved" };
   }
 
-  async function coreV2(c, ms, yieldFn) {
+  async function coreV2(c, ms, yieldFn, sig) {
     var chs = c.challenges || [];
     var cnt = +c.count || chs.length;
     var sm = +c.submax || 50000;
@@ -239,10 +237,10 @@
       sol[i] = await solveSubV2(i, sl, chs[i], sm, end, yieldFn);
       if (yieldFn) await yieldFn();
     }
-    return encodeV2(c, sol);
+    return encodeV2(c, sol, sig);
   }
 
-  function solveV2InWorkers(c, ms) {
+  function solveV2InWorkers(c, ms, sig) {
     if (!(g.Worker && g.Blob && g.URL && g.URL.createObjectURL)) {
       return Promise.reject(1);
     }
@@ -303,7 +301,7 @@
                 done++;
                 if (done === cnt) {
                   cleanup();
-                  resolve(encodeV2(c, sol));
+                  resolve(encodeV2(c, sol, sig));
                 } else {
                   assign(w);
                 }
@@ -323,13 +321,14 @@
 
   function solve(c, o) {
     var ms = +(o && o.timeoutMs) || 5000;
+    var sig = o && o.signals;
     if (isPowV2(c)) {
-      return solveV2InWorkers(c, ms).catch(function (e) {
-        return e === 1 ? coreV2(c, ms, tick) : Promise.reject(e);
+      return solveV2InWorkers(c, ms, sig).catch(function (e) {
+        return e === 1 ? coreV2(c, ms, tick, sig) : Promise.reject(e);
       });
     }
-    return solveInWorker(c, ms).catch(function (e) {
-      return e === 1 ? core(c, ms, tick) : Promise.reject(e);
+    return solveInWorker(c, ms, sig).catch(function (e) {
+      return e === 1 ? core(c, ms, tick, sig) : Promise.reject(e);
     });
   }
 
@@ -419,6 +418,14 @@
     setAttr(statusEl, "id", sid);
     var busy = false;
     var provider = reqProvider || "altcha";
+    var mountTs = Date.now(), interacted = false;
+    var onTr = function (e) { if (e && e.isTrusted === true) interacted = true; };
+    ["pointerdown", "keydown", "focusin"].forEach(function (ev) {
+      var po = { passive: true };
+      if (d.addEventListener) d.addEventListener(ev, onTr, po);
+      el.addEventListener(ev, onTr, po);
+      btn.addEventListener(ev, onTr, po);
+    });
 
     function emit(name, detail) {
       el.dispatchEvent(new g.CustomEvent("wordyeah:" + name, { detail: detail, bubbles: true }));
@@ -473,6 +480,12 @@
         return;
       }
       busy = true;
+      var sig = {
+        dwell_ms: Math.min(300000, Math.max(0, Math.round(Date.now() - mountTs))),
+        interacted: interacted,
+        webdriver: Boolean(g.navigator && g.navigator.webdriver),
+        hidden: d.visibilityState === "hidden"
+      };
       setState("busy", T[1], true);
       try {
         var reqBody = { sitekey: sk };
@@ -481,7 +494,7 @@
         var data = await issueChallenge(ep, fep, reqBody, fetchMs);
         var ch = data && data.challenge && data.challenge.salt ? data.challenge : data;
         provider = String((ch && ch.provider) || (data && data.provider) || provider || "altcha");
-        var tok = await solve(ch, { timeoutMs: solveMs });
+        var tok = await solve(ch, { timeoutMs: solveMs, signals: sig });
         field.value = tok;
         setState("ok", T[2], true);
         if (o.onSuccess) o.onSuccess(tok, { id: id, provider: provider });
@@ -518,6 +531,8 @@
 
     INSTANCES[id] = function () {
       busy = false;
+      interacted = false;
+      mountTs = Date.now();
       field.value = "";
       setState("idle", T[0], false);
     };

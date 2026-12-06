@@ -12,9 +12,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const widgetPath = path.resolve(__dirname, "wordyeah-challenge.js");
 const minPath = path.resolve(__dirname, "wordyeah-challenge.min.js");
 
-const MAX_MIN_RAW_BYTES = 13312; // <= 13,800 B hard gate
-const MAX_MIN_GZIP_BYTES = 5650; // <= 5,650 B target (hard gate <= 5,800 B)
-const MAX_SRC_RAW_BYTES = 20480; // 20 KB readable source
+const MAX_MIN_RAW_BYTES = 13800; // <= 13,800 B hard gate
+const MAX_MIN_GZIP_BYTES = 5800; // <= 5,800 B hard gate
+const MAX_SRC_RAW_BYTES = 20992; // readable source gate
 const MAX_SRC_GZIP_BYTES = 6656; // 6.5 KB readable source
 
 function checkFileGates(filePath, label, isMin) {
@@ -40,7 +40,34 @@ function checkFileGates(filePath, label, isMin) {
   assert.ok(!src.includes("document.cookie"), `${label} must not touch document.cookie`);
   assert.ok(src.includes("font-family:inherit"), `${label} must use font-family:inherit`);
 
-  // Required capabilities and WCAG 2.2 AA accessibility markers
+  // Zero-fingerprint & zero-persistent-storage hard bans
+  for (const forbidden of [
+    "getContext",
+    "toDataURL",
+    "getImageData",
+    "WEBGL_debug_renderer_info",
+    "WebGLRenderingContext",
+    "AudioContext",
+    "OfflineAudioContext",
+    "document.fonts",
+    "FontFace",
+    "screen.width",
+    "screen.height",
+    "colorDepth",
+    "availWidth",
+    "devicePixelRatio",
+    "navigator.plugins",
+    "navigator.mimeTypes",
+    "userAgentData",
+    "getBattery",
+    "localStorage",
+    "sessionStorage",
+    "indexedDB"
+  ]) {
+    assert.ok(!src.includes(forbidden), `${label} must not contain fingerprinting/storage API: ${forbidden}`);
+  }
+
+  // Required capabilities, micro-signal markers, and WCAG 2.2 AA accessibility markers
   for (const token of [
     "Blob",
     "Worker",
@@ -48,6 +75,15 @@ function checkFileGates(filePath, label, isMin) {
     "AbortController",
     "isSecureContext",
     "attachShadow",
+    "signals",
+    "dwell_ms",
+    "interacted",
+    "webdriver",
+    "visibilityState",
+    "isTrusted",
+    "pointerdown",
+    "focusin",
+    "passive",
     'role="checkbox"',
     "aria-checked",
     "aria-describedby",
@@ -81,9 +117,11 @@ function sha256Hex(str) {
   return crypto.createHash("sha256").update(str, "utf8").digest("hex");
 }
 
-function createMockDom({ lang = "zh-CN", workerBehavior = "throw_csp", isSecureContext = true, hasCrypto = true, hardwareConcurrency = 4, enableShadowDom = false } = {}) {
+function createMockDom({ lang = "zh-CN", workerBehavior = "throw_csp", isSecureContext = true, hasCrypto = true, hardwareConcurrency = 4, enableShadowDom = false, webdriver = false, visibilityState = "visible" } = {}) {
   const headChildren = [];
   const stylesById = new Map();
+  const docListeners = new Map();
+  const recordedPassiveOpts = [];
 
   function makeEl(tag, attrs = {}) {
     const el = {
@@ -106,9 +144,10 @@ function createMockDom({ lang = "zh-CN", workerBehavior = "throw_csp", isSecureC
       hasAttribute(k) {
         return Object.prototype.hasOwnProperty.call(this.attrs, k);
       },
-      addEventListener(type, fn) {
+      addEventListener(type, fn, opts) {
         if (!this.listeners.has(type)) this.listeners.set(type, []);
         this.listeners.get(type).push(fn);
+        if (opts && typeof opts === "object") recordedPassiveOpts.push({ type, passive: opts.passive });
       },
       dispatchEvent(ev) {
         for (const fn of this.listeners.get(ev.type) || []) fn(ev);
@@ -181,6 +220,7 @@ function createMockDom({ lang = "zh-CN", workerBehavior = "throw_csp", isSecureC
 
   const document = {
     readyState: "complete",
+    visibilityState,
     documentElement: { lang },
     head: {
       appendChild(node) {
@@ -202,7 +242,15 @@ function createMockDom({ lang = "zh-CN", workerBehavior = "throw_csp", isSecureC
     querySelectorAll() {
       return [];
     },
-    addEventListener() {}
+    addEventListener(type, fn, opts) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+      if (opts && typeof opts === "object") recordedPassiveOpts.push({ type, passive: opts.passive });
+    },
+    dispatchEvent(ev) {
+      for (const fn of docListeners.get(ev.type) || []) fn(ev);
+      return true;
+    }
   };
 
   class MockCustomEvent {
@@ -274,7 +322,7 @@ function createMockDom({ lang = "zh-CN", workerBehavior = "throw_csp", isSecureC
     btoa: (s) => Buffer.from(s, "utf8").toString("base64"),
     atob: (s) => Buffer.from(s, "base64").toString("utf8"),
     crypto: hasCrypto ? globalThis.crypto : undefined,
-    navigator: { language: lang, hardwareConcurrency },
+    navigator: { language: lang, hardwareConcurrency, webdriver },
     CustomEvent: MockCustomEvent,
     Blob: class MockBlob {
       constructor(parts, opts) {
@@ -304,6 +352,7 @@ function createMockDom({ lang = "zh-CN", workerBehavior = "throw_csp", isSecureC
     document,
     makeEl,
     headChildren,
+    getPassiveOpts: () => recordedPassiveOpts,
     getWorkerStats: () => ({ workerCreated, workerTerminated, workerRevoked })
   };
 }

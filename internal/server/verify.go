@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/netip"
@@ -160,22 +161,23 @@ func parseFlexInt64String(s string) flexInt64 {
 }
 
 type verifyRequest struct {
-	Secret              string           `json:"secret"`
-	Response            verifyTokenField `json:"response"`
-	Token               verifyTokenField `json:"token"`
-	Payload             verifyTokenField `json:"payload"`
-	CaptchaToken        verifyTokenField `json:"captcha_token"`
-	Sitekey             string           `json:"sitekey"`
-	Provider            string           `json:"provider"`
-	RemoteIP            string           `json:"remoteip"`
-	IdempotencyKey      string           `json:"idempotency_key"`
-	ExpectedAction      string           `json:"expected_action"`
-	Action              string           `json:"action"`
-	ExpectedPayloadHash string           `json:"expected_payload_hash"`
-	PayloadHash         string           `json:"payload_hash"`
-	SolveMs             flexInt64        `json:"solve_ms"`
-	ElapsedMs           flexInt64        `json:"elapsed_ms"`
-	Took                flexInt64        `json:"took"`
+	Secret              string                `json:"secret"`
+	Response            verifyTokenField      `json:"response"`
+	Token               verifyTokenField      `json:"token"`
+	Payload             verifyTokenField      `json:"payload"`
+	CaptchaToken        verifyTokenField      `json:"captcha_token"`
+	Sitekey             string                `json:"sitekey"`
+	Provider            string                `json:"provider"`
+	RemoteIP            string                `json:"remoteip"`
+	IdempotencyKey      string                `json:"idempotency_key"`
+	ExpectedAction      string                `json:"expected_action"`
+	Action              string                `json:"action"`
+	ExpectedPayloadHash string                `json:"expected_payload_hash"`
+	PayloadHash         string                `json:"payload_hash"`
+	SolveMs             flexInt64             `json:"solve_ms"`
+	ElapsedMs           flexInt64             `json:"elapsed_ms"`
+	Took                flexInt64             `json:"took"`
+	Signals             adaptive.MicroSignals `json:"signals"`
 }
 
 func (req *verifyRequest) extractToken() any {
@@ -227,6 +229,8 @@ type verifyResponse struct {
 	AgentID       string   `json:"agent_id,omitempty"`
 	AuthMethod    string   `json:"auth_method,omitempty"`
 	SolveAnomaly  bool     `json:"solve_anomaly,omitempty"`
+	BehaviorRisk  string   `json:"behavior_risk,omitempty"`
+	BehaviorFlags []string `json:"behavior_flags,omitempty"`
 }
 
 func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
@@ -381,19 +385,113 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 	resp.Action = res.Action
 	resp.PrincipalType = "human"
 	resp.AuthMethod = res.Provider
-	if adaptive.IsSolveSpeedAnomalous(sk.Difficulty, solveMs) {
+
+	solveAnomaly := adaptive.IsSolveSpeedAnomalous(sk.Difficulty, solveMs)
+	if solveAnomaly {
 		resp.SolveAnomaly = true
 		if rec := s.getUsage(); rec != nil {
 			if sr, ok := rec.(solveAnomalyRecorder); ok {
 				sr.RecordSolveAnomalyAt(sk.Sitekey, now)
 			}
 		}
-		if s.feedback != nil {
-			clientIP := resolveVerifyClientIP(s.cfg, r, req.RemoteIP)
-			s.feedback.RecordIP(clientIP, 15, 10*time.Minute, now)
+	}
+
+	sig := req.Signals
+	if !sig.Present {
+		sig = extractTokenMicroSignals(rawToken)
+	}
+	assessment := adaptive.EvaluateMicroSignals(sig, solveAnomaly)
+	if assessment.Level != "" && assessment.Level != adaptive.SignalLevelLow {
+		resp.BehaviorRisk = assessment.Level
+		resp.BehaviorFlags = assessment.Flags
+	}
+
+	subnetBoost := assessment.SubnetBoost
+	if solveAnomaly && subnetBoost < 15 {
+		subnetBoost = 15
+	}
+	if subnetBoost > 0 && s.feedback != nil {
+		if clientIP := resolveVerifyClientIP(s.cfg, r, req.RemoteIP); clientIP.IsValid() {
+			if prefix, err := adaptive.NormalizeFeedbackPrefix(netip.PrefixFrom(clientIP, clientIP.BitLen())); err == nil {
+				_ = s.feedback.RecordPrefix(prefix, subnetBoost, 10*time.Minute, now)
+			}
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func extractTokenMicroSignals(rawToken any) adaptive.MicroSignals {
+	switch v := rawToken.(type) {
+	case string:
+		s := strings.TrimSpace(v)
+		if s == "" {
+			return adaptive.MicroSignals{}
+		}
+		if s[0] == '{' {
+			if !strings.Contains(s, `"signals"`) {
+				return adaptive.MicroSignals{}
+			}
+			buf := getJSONBuf()
+			defer putJSONBuf(buf)
+			buf.WriteString(s)
+			sig, _ := adaptive.ExtractSignalsFieldFromObjectJSON(buf.Bytes())
+			return sig
+		}
+
+		var encodings [4]*base64.Encoding
+		hasURL := strings.IndexByte(s, '-') >= 0 || strings.IndexByte(s, '_') >= 0
+		if hasURL {
+			if len(s)%4 == 0 {
+				encodings = [4]*base64.Encoding{base64.URLEncoding, base64.RawURLEncoding, base64.StdEncoding, base64.RawStdEncoding}
+			} else {
+				encodings = [4]*base64.Encoding{base64.RawURLEncoding, base64.URLEncoding, base64.RawStdEncoding, base64.StdEncoding}
+			}
+		} else {
+			if len(s)%4 == 0 {
+				encodings = [4]*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding}
+			} else {
+				encodings = [4]*base64.Encoding{base64.RawStdEncoding, base64.StdEncoding, base64.RawURLEncoding, base64.URLEncoding}
+			}
+		}
+
+		buf := getJSONBuf()
+		defer putJSONBuf(buf)
+
+		for _, enc := range encodings {
+			srcLen := len(s)
+			maxLen := enc.DecodedLen(srcLen)
+			var avail []byte
+			var stackBuf [2048]byte
+			if srcLen+maxLen <= len(stackBuf) {
+				avail = stackBuf[:]
+			} else {
+				buf.Reset()
+				buf.Grow(srcLen + maxLen)
+				avail = buf.AvailableBuffer()
+			}
+			src := append(avail[:0], s...)
+			dst := avail[srcLen : srcLen+maxLen]
+			n, err := enc.Decode(dst, src)
+			if err != nil || n == 0 {
+				continue
+			}
+			trimmed := bytes.TrimSpace(dst[:n])
+			if len(trimmed) == 0 || trimmed[0] != '{' {
+				continue
+			}
+			sig, _ := adaptive.ExtractSignalsFieldFromObjectJSON(trimmed)
+			return sig
+		}
+		return adaptive.MicroSignals{}
+	case json.RawMessage:
+		sig, _ := adaptive.ExtractSignalsFieldFromObjectJSON(v)
+		return sig
+	case []byte:
+		sig, _ := adaptive.ExtractSignalsFieldFromObjectJSON(v)
+		return sig
+	default:
+		return adaptive.MicroSignals{}
+	}
 }
 
 func resolveVerifyClientIP(cfg *config.Config, r *http.Request, remoteIP string) netip.Addr {
@@ -651,6 +749,11 @@ func parseVerifyForm(trimmed string) (verifyRequest, error) {
 	req.SolveMs = parseFlexInt64String(vals.Get("solve_ms"))
 	req.ElapsedMs = parseFlexInt64String(vals.Get("elapsed_ms"))
 	req.Took = parseFlexInt64String(vals.Get("took"))
+	if rawSig := strings.TrimSpace(vals.Get("signals")); rawSig != "" {
+		if parsedSig, err := adaptive.ParseMicroSignalsJSON([]byte(rawSig)); err == nil {
+			req.Signals = parsedSig
+		}
+	}
 	return req, nil
 }
 
