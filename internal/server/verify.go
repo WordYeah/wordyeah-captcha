@@ -29,14 +29,16 @@ var (
 	errActionMismatch       = []string{"action-mismatch"}
 	errPayloadHashMismatch  = []string{"payload-hash-mismatch"}
 
-	errAgentBlocked       = []string{"agent-blocked"}
-	errAgentPowRequired   = []string{"agent-pow-required"}
-	errInvalidAgentPass   = []string{"invalid-agent-passport"}
-	errAgentExpired       = []string{"agent-passport-expired"}
-	errAgentRevoked       = []string{"agent-passport-revoked"}
-	errAgentSitekeyDenied = []string{"agent-sitekey-not-allowed"}
-	errAgentActionDenied  = []string{"agent-action-not-allowed"}
-	errAgentRateLimited   = []string{"agent-rate-limited"}
+	errAgentBlocked              = []string{"agent-blocked"}
+	errAgentPowRequired          = []string{"agent-pow-required"}
+	errInvalidAgentPass          = []string{"invalid-agent-passport"}
+	errAgentExpired              = []string{"agent-passport-expired"}
+	errAgentRevoked              = []string{"agent-passport-revoked"}
+	errAgentSitekeyDenied        = []string{"agent-sitekey-not-allowed"}
+	errAgentActionDenied         = []string{"agent-action-not-allowed"}
+	errAgentRateLimited          = []string{"agent-rate-limited"}
+	errAgentDirectoryUntrusted   = []string{"agent-directory-untrusted"}
+	errAgentDirectoryUnavailable = []string{"agent-directory-unavailable"}
 )
 
 var reasonToErrorCodes = map[string][]string{
@@ -63,6 +65,8 @@ var agentReasonToErrorCodes = map[string][]string{
 	"sitekey_not_allowed":      errAgentSitekeyDenied,
 	"agent_action_not_allowed": errAgentActionDenied,
 	"agent_rate_limited":       errAgentRateLimited,
+	"untrusted_directory":      errAgentDirectoryUntrusted,
+	"directory_fetch_failed":   errAgentDirectoryUnavailable,
 }
 
 type verifyTokenField struct {
@@ -227,13 +231,13 @@ type verifyResponse struct {
 
 func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed")
+		writeNegotiatedError(w, r, http.StatusMethodNotAllowed, "method_not_allowed")
 		return
 	}
 
 	req, status, errMsg := readVerifyRequest(r)
 	if errMsg != "" {
-		writeJSONError(w, status, errMsg)
+		writeNegotiatedError(w, r, status, errMsg)
 		return
 	}
 
@@ -279,6 +283,10 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 		s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
 		if rec := s.getUsage(); rec != nil {
 			rec.RecordRejected(sk.Sitekey, now)
+		}
+		if wantsProblemJSON(r) {
+			writeProblemJSON(w, r, newPowRequiredProblem(r, sk.Sitekey, "missing_input_response"))
+			return
 		}
 		writeJSON(w, http.StatusOK, buildVerifyResponse(false, "missing_input_response", "", sk.Provider, sk.PrimaryHostname, now, errMissingInputResponse))
 		return
@@ -369,6 +377,11 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 	resp.AuthMethod = res.Provider
 	if adaptive.IsSolveSpeedAnomalous(sk.Difficulty, solveMs) {
 		resp.SolveAnomaly = true
+		if rec := s.getUsage(); rec != nil {
+			if sr, ok := rec.(solveAnomalyRecorder); ok {
+				sr.RecordSolveAnomalyAt(sk.Sitekey, now)
+			}
+		}
 		if s.feedback != nil {
 			clientIP := resolveVerifyClientIP(s.cfg, r, req.RemoteIP)
 			s.feedback.RecordIP(clientIP, 15, 10*time.Minute, now)
@@ -407,6 +420,10 @@ func (s *Server) handleVerifyAgent(w http.ResponseWriter, r *http.Request, sk co
 		if rec := s.getUsage(); rec != nil {
 			rec.RecordRejected(sk.Sitekey, now)
 		}
+		if wantsProblemJSON(r) {
+			writeProblemJSON(w, r, newPowRequiredProblem(r, sk.Sitekey, "agent_pow_required"))
+			return
+		}
 		resp := buildVerifyResponse(false, "agent_pow_required", "", sk.Provider, sk.PrimaryHostname, now, errAgentPowRequired)
 		resp.PrincipalType = "unknown_bot"
 		writeJSON(w, http.StatusOK, resp)
@@ -414,25 +431,47 @@ func (s *Server) handleVerifyAgent(w http.ResponseWriter, r *http.Request, sk co
 	}
 
 	rt := s.loadRuntime()
-	if rt.AgentVerifier == nil {
-		s.metrics.IncRejected()
-		s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
-		if rec := s.getUsage(); rec != nil {
-			rec.RecordRejected(sk.Sitekey, now)
-		}
-		resp := buildVerifyResponse(false, "agent_verifier_unconfigured", "", sk.Provider, sk.PrimaryHostname, now, errInvalidAgentPass)
-		resp.PrincipalType = "unknown_bot"
-		writeJSON(w, http.StatusOK, resp)
-		return
-	}
-
 	var ares agentpass.VerifyResult
-	if agentPassHeader != "" {
-		ares = rt.AgentVerifier.VerifyPassportWithAction(agentPassHeader, sk.Sitekey, expectedAction, now)
-	} else if agentpass.IsPassportToken(rawTokenStr) {
-		ares = rt.AgentVerifier.VerifyPassportWithAction(rawTokenStr, sk.Sitekey, expectedAction, now)
+	if agentPassHeader != "" || agentpass.IsPassportToken(rawTokenStr) {
+		if rt.AgentVerifier == nil {
+			s.metrics.IncRejected()
+			s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
+			if rec := s.getUsage(); rec != nil {
+				rec.RecordRejected(sk.Sitekey, now)
+			}
+			resp := buildVerifyResponse(false, "agent_verifier_unconfigured", "", sk.Provider, sk.PrimaryHostname, now, errInvalidAgentPass)
+			resp.PrincipalType = "unknown_bot"
+			writeJSON(w, http.StatusOK, resp)
+			return
+		}
+		tok := agentPassHeader
+		if tok == "" {
+			tok = rawTokenStr
+		}
+		ares = rt.AgentVerifier.VerifyPassportWithAction(tok, sk.Sitekey, expectedAction, now)
 	} else {
-		ares = rt.AgentVerifier.VerifyRFC9421Request(r, sk.Sitekey, now)
+		attempted := false
+		if rt.AgentVerifier != nil {
+			ares = rt.AgentVerifier.VerifyRFC9421Request(r, sk.Sitekey, now)
+			attempted = true
+		}
+		if !ares.Valid && strings.TrimSpace(r.Header.Get(agentpass.HeaderSignatureAgent)) != "" && len(sk.TrustedAgentDirectories) > 0 {
+			if dc := s.getDirectoryClient(); dc != nil {
+				ares = dc.VerifyFederatedRFC9421(r.Context(), r, sk.Sitekey, sk.TrustedAgentDirectories, now)
+				attempted = true
+			}
+		}
+		if !attempted {
+			s.metrics.IncRejected()
+			s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
+			if rec := s.getUsage(); rec != nil {
+				rec.RecordRejected(sk.Sitekey, now)
+			}
+			resp := buildVerifyResponse(false, "agent_verifier_unconfigured", "", sk.Provider, sk.PrimaryHostname, now, errInvalidAgentPass)
+			resp.PrincipalType = "unknown_bot"
+			writeJSON(w, http.StatusOK, resp)
+			return
+		}
 	}
 
 	if ares.Valid {
@@ -440,6 +479,9 @@ func (s *Server) handleVerifyAgent(w http.ResponseWriter, r *http.Request, sk co
 		s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeAgentVerified, 0, now)
 		if rec := s.getUsage(); rec != nil {
 			rec.RecordVerified(sk.Sitekey, now)
+			if ar, ok := rec.(agentVerifiedRecorder); ok {
+				ar.RecordAgentVerifiedAt(sk.Sitekey, now)
+			}
 		}
 		resp := buildVerifyResponse(true, "verified", ares.JTI, ares.AuthMethod, sk.PrimaryHostname, now, nil)
 		resp.Action = expectedAction

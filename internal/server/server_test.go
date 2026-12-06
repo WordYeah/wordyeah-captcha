@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -2015,6 +2016,884 @@ func TestAgentPassportAllowedActionsAndSignatureDirectoryEndpoint(t *testing.T) 
 		if resp.Success || resp.Reason != "agent_action_not_allowed" ||
 			len(resp.ErrorCodes) != 1 || resp.ErrorCodes[0] != "agent-action-not-allowed" {
 			t.Fatalf("expected agent_action_not_allowed rejection, got %+v", resp)
+		}
+	}
+}
+
+// newDirectoryClientForServerTest wires a local httptest.Server client into a real
+// *agentpass.DirectoryClient without touching internal/agentpass/.
+func newDirectoryClientForServerTest(httpClient *http.Client, allowInsecure bool) *agentpass.DirectoryClient {
+	dc := agentpass.NewDirectoryClient()
+	v := reflect.ValueOf(dc).Elem()
+	if httpClient != nil {
+		cf := v.FieldByName("client")
+		reflect.NewAt(cf.Type(), cf.Addr().UnsafePointer()).Elem().Set(reflect.ValueOf(httpClient))
+	}
+	sf := v.FieldByName("strictSSRF")
+	reflect.NewAt(sf.Type(), sf.Addr().UnsafePointer()).Elem().SetBool(httpClient == nil && !allowInsecure)
+	af := v.FieldByName("allowInsecureForTest")
+	reflect.NewAt(af.Type(), af.Addr().UnsafePointer()).Elem().SetBool(allowInsecure)
+	return dc
+}
+
+func TestRequireOriginEnforcementAndBackwardCompatibility(t *testing.T) {
+	srv, ms := newTestServer(t, "test-hmac-require-origin", nil)
+	defer ms.Close()
+
+	rt, err := controlplane.BuildRuntimeState(controlplane.SnapshotPayload{
+		SchemaVersion: 1,
+		Revision:      1,
+		Sitekeys: []config.SitekeyConfig{
+			{
+				Sitekey:        "wy_strict_origin",
+				Secret:         "sec_strict_origin",
+				Provider:       wycrypto.ProviderAltcha,
+				AllowedOrigins: []string{"*"},
+				RequireOrigin:  true,
+			},
+			{
+				Sitekey:        "wy_compat_origin",
+				Secret:         "sec_compat_origin",
+				Provider:       wycrypto.ProviderAltcha,
+				AllowedOrigins: []string{"*"},
+				RequireOrigin:  false,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildRuntimeState: %v", err)
+	}
+	srv.SetRuntimeState(rt)
+
+	// 1. RequireOrigin=true rejects missing or whitespace-only Origin & Referer on issue and degrade with 403 origin_required.
+	for _, endpoint := range []string{"/v1/public/challenge/issue", "/v1/public/challenge/degrade"} {
+		for _, hdrs := range []map[string]string{
+			{},
+			{"Origin": "   ", "Referer": "\t"},
+		} {
+			req := httptest.NewRequest(http.MethodPost, endpoint, strings.NewReader(`{"sitekey":"wy_strict_origin"}`))
+			req.RemoteAddr = "127.0.0.1:42000"
+			for k, v := range hdrs {
+				req.Header.Set(k, v)
+			}
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("%s missing origin expected 403, got %d body=%s", endpoint, rec.Code, rec.Body.String())
+			}
+			var body map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatalf("decode %s error body: %v", endpoint, err)
+			}
+			if body["detail"] != "origin_required" || body["error"] != "origin_required" {
+				t.Fatalf("%s expected origin_required, got %+v", endpoint, body)
+			}
+		}
+	}
+
+	// 2. RequireOrigin=true allows valid Origin OR valid Referer.
+	{
+		originReq := httptest.NewRequest(http.MethodPost, "/v1/public/challenge/issue", strings.NewReader(`{"sitekey":"wy_strict_origin"}`))
+		originReq.RemoteAddr = "127.0.0.1:42001"
+		originReq.Header.Set("Origin", "https://portal.wuyan.org")
+		originRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(originRec, originReq)
+		if originRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK with valid Origin, got %d body=%s", originRec.Code, originRec.Body.String())
+		}
+
+		refReq := httptest.NewRequest(http.MethodPost, "/v1/public/challenge/issue", strings.NewReader(`{"sitekey":"wy_strict_origin"}`))
+		refReq.RemoteAddr = "127.0.0.1:42002"
+		refReq.Header.Set("Referer", "https://portal.wuyan.org/login?next=/dashboard")
+		refRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(refRec, refReq)
+		if refRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK with valid Referer, got %d body=%s", refRec.Code, refRec.Body.String())
+		}
+	}
+
+	// 3. RequireOrigin=false preserves 100% backward compatibility (wildcard "*" allows missing Origin/Referer).
+	{
+		compatIssue := httptest.NewRequest(http.MethodPost, "/v1/public/challenge/issue", strings.NewReader(`{"sitekey":"wy_compat_origin"}`))
+		compatIssue.RemoteAddr = "127.0.0.1:42003"
+		compatIssueRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(compatIssueRec, compatIssue)
+		if compatIssueRec.Code != http.StatusOK {
+			t.Fatalf("expected RequireOrigin=false issue to succeed without Origin, got %d body=%s", compatIssueRec.Code, compatIssueRec.Body.String())
+		}
+
+		compatDeg := httptest.NewRequest(http.MethodPost, "/v1/public/challenge/degrade", strings.NewReader(`{"sitekey":"wy_compat_origin"}`))
+		compatDeg.RemoteAddr = "127.0.0.1:42004"
+		compatDegRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(compatDegRec, compatDeg)
+		if compatDegRec.Code != http.StatusAccepted {
+			t.Fatalf("expected RequireOrigin=false degrade to succeed without Origin, got %d body=%s", compatDegRec.Code, compatDegRec.Body.String())
+		}
+	}
+}
+
+func TestFederatedRFC9421DirectoryVerification(t *testing.T) {
+	srv, ms := newTestServer(t, "test-hmac-fed-rfc9421", nil)
+	defer ms.Close()
+
+	fixedNow := time.Date(2026, 12, 6, 11, 0, 0, 0, time.UTC)
+	srv.nowFunc = func() time.Time { return fixedNow }
+
+	fedPub, fedPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey fed: %v", err)
+	}
+	fedPubB64 := base64.RawURLEncoding.EncodeToString(fedPub)
+
+	localPub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey local: %v", err)
+	}
+	localPubB64 := base64.RawURLEncoding.EncodeToString(localPub)
+
+	var dirStatus atomic.Int32
+	dirStatus.Store(http.StatusOK)
+	var dirHits atomic.Int32
+
+	dirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != agentpass.WellKnownSignaturesDirectoryPath {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		dirHits.Add(1)
+		code := int(dirStatus.Load())
+		if code != http.StatusOK {
+			w.WriteHeader(code)
+			return
+		}
+		doc := agentpass.BuildSignaturesDirectoryDoc([]agentpass.PublicKeyEntry{
+			{KeyID: "fed-agent-k1", PublicKey: fedPubB64},
+		})
+		w.Header().Set("Content-Type", agentpass.ContentTypeSignaturesDirectory)
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(doc)
+	}))
+	defer dirSrv.Close()
+
+	var untrustedHits atomic.Int32
+	untrustedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		untrustedHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer untrustedSrv.Close()
+
+	var brokenHits atomic.Int32
+	brokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		brokenHits.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer brokenSrv.Close()
+
+	srv.SetDirectoryClient(newDirectoryClientForServerTest(dirSrv.Client(), true))
+
+	// Case A: Zero local AgentPublicKeys (rt.AgentVerifier == nil) succeeds via federated Signature-Agent!
+	rtNoLocal, err := controlplane.BuildRuntimeState(controlplane.SnapshotPayload{
+		SchemaVersion: 1,
+		Revision:      1,
+		Sitekeys: []config.SitekeyConfig{
+			{
+				Sitekey:                 "wy_fed_only",
+				Secret:                  "sec_fed_only",
+				Provider:                wycrypto.ProviderAltcha,
+				AllowedOrigins:          []string{"https://example.com"},
+				AgentPolicy:             config.AgentPolicyAllowVerified,
+				TrustedAgentDirectories: []string{dirSrv.URL, brokenSrv.URL},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildRuntimeState rtNoLocal: %v", err)
+	}
+	srv.SetRuntimeState(rtNoLocal)
+
+	signFedVerifyReq := func(sigAgentOrigin, secret, action string) *http.Request {
+		payload := `{"secret":"` + secret + `","expected_action":"` + action + `"}`
+		req := httptest.NewRequest(http.MethodPost, "https://captcha.wenpai.net/v1/siteverify", strings.NewReader(payload))
+		req.Host = "captcha.wenpai.net"
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(agentpass.HeaderSignatureAgent, `"`+sigAgentOrigin+`"`)
+		if err := agentpass.SignRFC9421Request(req, "fed-agent-k1", fedPriv, fixedNow.Add(-5*time.Second), fixedNow.Add(2*time.Minute)); err != nil {
+			t.Fatalf("SignRFC9421Request: %v", err)
+		}
+		return req
+	}
+
+	{
+		req := signFedVerifyReq(dirSrv.URL, "sec_fed_only", "crawl:read")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("federated verify status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var resp verifyResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode federated resp: %v", err)
+		}
+		if !resp.Success || resp.PrincipalType != agentpass.PrincipalVerifiedAgent ||
+			resp.AuthMethod != agentpass.AuthMethodRFC9421Federated ||
+			resp.AgentID != strings.ToLower(dirSrv.URL) || resp.Action != "crawl:read" {
+			t.Fatalf("unexpected federated verify response (no local verifier): %+v", resp)
+		}
+		if dirHits.Load() != 1 {
+			t.Fatalf("expected 1 directory fetch, got %d", dirHits.Load())
+		}
+	}
+
+	// Case B: Local AgentVerifier configured with an unrelated key -> local misses (unknown_key) -> falls back to federated directory!
+	rtWithLocal, err := controlplane.BuildRuntimeState(controlplane.SnapshotPayload{
+		SchemaVersion: 1,
+		Revision:      2,
+		Sitekeys: []config.SitekeyConfig{
+			{
+				Sitekey:                 "wy_fed_fallback",
+				Secret:                  "sec_fed_fallback",
+				Provider:                wycrypto.ProviderAltcha,
+				AllowedOrigins:          []string{"https://example.com"},
+				AgentPolicy:             config.AgentPolicyAllowVerified,
+				TrustedAgentDirectories: []string{dirSrv.URL, brokenSrv.URL},
+			},
+		},
+		AgentPublicKeys: []agentpass.PublicKeyEntry{
+			{
+				KeyID:           "local-only-k1",
+				PublicKey:       localPubB64,
+				AgentID:         "agt_local",
+				AllowedSitekeys: []string{"wy_fed_fallback"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildRuntimeState rtWithLocal: %v", err)
+	}
+	srv.SetRuntimeState(rtWithLocal)
+
+	{
+		req := signFedVerifyReq(dirSrv.URL, "sec_fed_fallback", "feed:index")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		var resp verifyResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode fallback federated resp: %v", err)
+		}
+		if !resp.Success || resp.PrincipalType != agentpass.PrincipalVerifiedAgent ||
+			resp.AuthMethod != agentpass.AuthMethodRFC9421Federated ||
+			resp.AgentID != strings.ToLower(dirSrv.URL) || resp.Action != "feed:index" {
+			t.Fatalf("unexpected fallback federated verify response: %+v", resp)
+		}
+		if dirHits.Load() != 1 {
+			t.Fatalf("expected cached directory entry to be reused (hits=1), got %d", dirHits.Load())
+		}
+	}
+
+	// Case C: Untrusted Signature-Agent origin rejected with agent-directory-untrusted and 0 outbound hits!
+	{
+		req := signFedVerifyReq(untrustedSrv.URL, "sec_fed_fallback", "feed:index")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		var resp verifyResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode untrusted resp: %v", err)
+		}
+		if resp.Success || resp.Reason != "untrusted_directory" ||
+			resp.PrincipalType != "unknown_bot" ||
+			len(resp.ErrorCodes) != 1 || resp.ErrorCodes[0] != "agent-directory-untrusted" {
+			t.Fatalf("expected agent-directory-untrusted, got %+v", resp)
+		}
+		if untrustedHits.Load() != 0 {
+			t.Fatalf("untrusted Signature-Agent must never trigger outbound fetch, got %d hits", untrustedHits.Load())
+		}
+	}
+
+	// Case D: Trusted directory returning 503 fails closed with agent-directory-unavailable.
+	{
+		req := signFedVerifyReq(brokenSrv.URL, "sec_fed_fallback", "feed:index")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		var resp verifyResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode broken directory resp: %v", err)
+		}
+		if resp.Success || resp.Reason != "directory_fetch_failed" ||
+			resp.PrincipalType != "unknown_bot" ||
+			len(resp.ErrorCodes) != 1 || resp.ErrorCodes[0] != "agent-directory-unavailable" {
+			t.Fatalf("expected agent-directory-unavailable, got %+v", resp)
+		}
+		if brokenHits.Load() != 1 {
+			t.Fatalf("expected 1 fetch attempt to broken trusted directory, got %d", brokenHits.Load())
+		}
+	}
+}
+
+type minimalLegacyUsageRecorder struct {
+	verified atomic.Int64
+}
+
+func (m *minimalLegacyUsageRecorder) RecordIssued(string, time.Time)   {}
+func (m *minimalLegacyUsageRecorder) RecordVerified(string, time.Time) { m.verified.Add(1) }
+func (m *minimalLegacyUsageRecorder) RecordVerifiedWithSolveMs(string, time.Time, int64) {
+	m.verified.Add(1)
+}
+func (m *minimalLegacyUsageRecorder) RecordRejected(string, time.Time)    {}
+func (m *minimalLegacyUsageRecorder) RecordDegraded(string, time.Time)    {}
+func (m *minimalLegacyUsageRecorder) RecordRateLimited(string, time.Time) {}
+func (m *minimalLegacyUsageRecorder) RecordEscalated(string, time.Time)   {}
+
+func TestExtendedUsageAggregatorAgentVerifiedAndSolveAnomaly(t *testing.T) {
+	srv, ms := newTestServer(t, "test-hmac-usage-ext", nil)
+	defer ms.Close()
+
+	fixedNow := time.Date(2026, 12, 6, 11, 15, 20, 0, time.UTC)
+	srv.nowFunc = func() time.Time { return fixedNow }
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	pubB64 := base64.RawURLEncoding.EncodeToString(pub)
+
+	rt, err := controlplane.BuildRuntimeState(controlplane.SnapshotPayload{
+		SchemaVersion: 1,
+		Revision:      1,
+		Sitekeys: []config.SitekeyConfig{
+			{
+				Sitekey:            "wy_usage_ext",
+				Secret:             "sec_usage_ext",
+				Provider:           wycrypto.ProviderAltcha,
+				AllowedOrigins:     []string{"https://example.com"},
+				MaxNumber:          500,
+				Difficulty:         4,
+				TTLSeconds:         120,
+				RateLimitPerMinute: 120,
+				AgentPolicy:        config.AgentPolicyAllowVerified,
+			},
+		},
+		AgentPublicKeys: []agentpass.PublicKeyEntry{
+			{
+				KeyID:           "usage-agent-k1",
+				PublicKey:       pubB64,
+				AgentID:         "agt_usage_bot",
+				AllowedSitekeys: []string{"wy_usage_ext"},
+				QPSLimit:        100,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildRuntimeState: %v", err)
+	}
+	srv.SetRuntimeState(rt)
+
+	passport, err := agentpass.SignPassport(priv, agentpass.PassportClaims{
+		Version:         1,
+		KeyID:           "usage-agent-k1",
+		JTI:             "jti_usage_01",
+		AgentID:         "agt_usage_bot",
+		AllowedSitekeys: []string{"wy_usage_ext"},
+		QPSLimit:        100,
+		IssuedAt:        fixedNow.Add(-10 * time.Second).Unix(),
+		ExpiresAt:       fixedNow.Add(10 * time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("SignPassport: %v", err)
+	}
+
+	// Verify legacy UsageRecorder without optional methods continues to work directly.
+	legacyRec := &minimalLegacyUsageRecorder{}
+	srv.SetUsageRecorder(legacyRec)
+	{
+		req := httptest.NewRequest(http.MethodPost, "/v1/siteverify", strings.NewReader(`{"secret":"sec_usage_ext"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(agentpass.HeaderAgentPass, passport)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || legacyRec.verified.Load() != 1 {
+			t.Fatalf("legacy recorder agent verify failed: code=%d verified=%d", rec.Code, legacyRec.verified.Load())
+		}
+	}
+
+	// Attach real controlplane.UsageAggregator and verify agent_verified + solve_anomaly batch increments.
+	var (
+		mu      sync.Mutex
+		batches []controlplane.UsageBatch
+	)
+	cpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var b controlplane.UsageBatch
+		_ = json.Unmarshal(raw, &b)
+		mu.Lock()
+		batches = append(batches, b)
+		mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer cpSrv.Close()
+
+	agg := controlplane.NewUsageAggregator(config.ControlPlaneConfig{
+		URL:        cpSrv.URL,
+		Token:      "cp-tok",
+		HMACSecret: "cp-sec",
+		NodeID:     "node-wave2a",
+	})
+	srv.SetUsageRecorder(agg)
+
+	// 1. Two verified agent requests (passport + RFC 9421).
+	{
+		req1 := httptest.NewRequest(http.MethodPost, "/v1/siteverify", strings.NewReader(`{"secret":"sec_usage_ext"}`))
+		req1.Header.Set("Content-Type", "application/json")
+		req1.Header.Set(agentpass.HeaderAgentPass, passport)
+		rec1 := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec1, req1)
+		if rec1.Code != http.StatusOK {
+			t.Fatalf("agent passport verify status=%d", rec1.Code)
+		}
+
+		req2 := httptest.NewRequest(http.MethodPost, "https://captcha.wenpai.net/v1/siteverify", strings.NewReader(`{"secret":"sec_usage_ext"}`))
+		req2.Host = "captcha.wenpai.net"
+		req2.Header.Set("Content-Type", "application/json")
+		if err := agentpass.SignRFC9421Request(req2, "usage-agent-k1", priv, fixedNow.Add(-5*time.Second), fixedNow.Add(time.Minute)); err != nil {
+			t.Fatalf("SignRFC9421Request: %v", err)
+		}
+		rec2 := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec2, req2)
+		if rec2.Code != http.StatusOK {
+			t.Fatalf("rfc9421 verify status=%d", rec2.Code)
+		}
+	}
+
+	issueAndSolve := func() string {
+		req := httptest.NewRequest(http.MethodPost, "/v1/public/challenge/issue", strings.NewReader(`{"sitekey":"wy_usage_ext"}`))
+		req.RemoteAddr = "127.0.0.1:43000"
+		req.Header.Set("Origin", "https://example.com")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("issue status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return solveAltchaChallenge(t, out["challenge"].(map[string]any))
+	}
+
+	// 2. Anomalous PoW solve (solve_ms=2 on difficulty=4 -> solve_anomaly=true) + normal PoW solve (solve_ms=60).
+	{
+		tokFast := issueAndSolve()
+		fastBody, _ := json.Marshal(map[string]any{
+			"secret":   "sec_usage_ext",
+			"response": tokFast,
+			"remoteip": "198.51.100.44",
+			"solve_ms": 2,
+		})
+		fastReq := httptest.NewRequest(http.MethodPost, "/v1/siteverify", bytes.NewReader(fastBody))
+		fastReq.Header.Set("Content-Type", "application/json")
+		fastRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(fastRec, fastReq)
+
+		tokNorm := issueAndSolve()
+		normBody, _ := json.Marshal(map[string]any{
+			"secret":   "sec_usage_ext",
+			"response": tokNorm,
+			"remoteip": "198.51.101.44",
+			"solve_ms": 60,
+		})
+		normReq := httptest.NewRequest(http.MethodPost, "/v1/siteverify", bytes.NewReader(normBody))
+		normReq.Header.Set("Content-Type", "application/json")
+		normRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(normRec, normReq)
+	}
+
+	if err := agg.FlushOnce(context.Background()); err != nil {
+		t.Fatalf("FlushOnce: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(batches) != 1 || len(batches[0].Buckets) != 1 {
+		t.Fatalf("expected 1 batch with 1 bucket, got %+v", batches)
+	}
+	b := batches[0].Buckets[0]
+	if b.Sitekey != "wy_usage_ext" || b.Issued != 2 || b.Verified != 4 || b.AgentVerified != 2 || b.SolveAnomaly != 1 {
+		t.Fatalf("unexpected usage bucket counts (want issued=2 verified=4 agent_verified=2 solve_anomaly=1): %+v", b)
+	}
+}
+
+func TestRFC9457ProblemDetailsNegotiationAndCompatibility(t *testing.T) {
+	srv, ms := newTestServer(t, "test-hmac-rfc9457", nil)
+	defer ms.Close()
+
+	fixedNow := time.Date(2026, 12, 6, 11, 30, 0, 0, time.UTC)
+	srv.nowFunc = func() time.Time { return fixedNow }
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	pubB64 := base64.RawURLEncoding.EncodeToString(pub)
+
+	rt, err := controlplane.BuildRuntimeState(controlplane.SnapshotPayload{
+		SchemaVersion: 1,
+		Revision:      1,
+		Sitekeys: []config.SitekeyConfig{
+			{
+				Sitekey:            "wy_prob_strict",
+				Secret:             "sec_prob_strict",
+				Provider:           wycrypto.ProviderAltcha,
+				AllowedOrigins:     []string{"https://app.wuyan.org"},
+				RequireOrigin:      true,
+				RateLimitPerMinute: 1,
+				AgentPolicy:        config.AgentPolicyPowOnly,
+			},
+			{
+				Sitekey:        "wy_prob_susp",
+				Secret:         "sec_prob_susp",
+				Provider:       wycrypto.ProviderAltcha,
+				AllowedOrigins: []string{"https://app.wuyan.org"},
+				Suspended:      true,
+			},
+		},
+		BlockedOrigins: []string{"https://blocked.evil.invalid"},
+		AgentPublicKeys: []agentpass.PublicKeyEntry{
+			{
+				KeyID:           "prob-agent-k1",
+				PublicKey:       pubB64,
+				AgentID:         "agt_prob",
+				AllowedSitekeys: []string{"wy_prob_strict"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildRuntimeState: %v", err)
+	}
+	srv.SetRuntimeState(rt)
+
+	validTrace := "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+	wantTraceID := "4bf92f3577b34da6a3ce929d0e0e4736"
+
+	// 1. /v1/siteverify, /v1/verify, /v1/public/challenge/verify missing_input_response:
+	//    - With Accept: application/problem+json (or X-WordYeah-Problem-Details: 1) -> 403 pow-required
+	//    - Without negotiation (or q=0) -> 200 OK legacy verifyResponse
+	for i, path := range []string{"/v1/siteverify", "/v1/verify", "/v1/public/challenge/verify"} {
+		probReq := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"secret":"sec_prob_strict"}`))
+		probReq.Header.Set("Content-Type", "application/json")
+		if i == 1 {
+			probReq.Header.Set("X-WordYeah-Problem-Details", "1")
+		} else {
+			probReq.Header.Set("Accept", "application/json, Application/Problem+JSON;q=0.9")
+		}
+		probReq.Header.Set("traceparent", validTrace)
+		probRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(probRec, probReq)
+
+		if probRec.Code != http.StatusForbidden {
+			t.Fatalf("%s problem status=%d, want 403 body=%s", path, probRec.Code, probRec.Body.String())
+		}
+		if ct := probRec.Header().Get("Content-Type"); ct != ContentTypeProblemJSON {
+			t.Fatalf("%s Content-Type=%q, want %q", path, ct, ContentTypeProblemJSON)
+		}
+		var pd ProblemDetail
+		if err := json.Unmarshal(probRec.Body.Bytes(), &pd); err != nil {
+			t.Fatalf("decode %s ProblemDetail: %v", path, err)
+		}
+		if pd.Type != "https://wuyan.org/probs/pow-required" ||
+			pd.Status != http.StatusForbidden ||
+			pd.Sitekey != "wy_prob_strict" ||
+			pd.IssueURL != "/v1/public/challenge/issue" ||
+			pd.RecommendedProvider != "wordyeah-pow-v2" ||
+			pd.WellKnownAgent != "/.well-known/wordyeah-agent.json" ||
+			pd.Error != "missing_input_response" ||
+			pd.Instance != path ||
+			pd.TraceID != wantTraceID {
+			t.Fatalf("%s unexpected pow-required ProblemDetail: %+v", path, pd)
+		}
+
+		// Plain request without problem+json opt-in preserves 100% legacy 200 OK JSON format!
+		plainReq := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"secret":"sec_prob_strict"}`))
+		plainReq.Header.Set("Content-Type", "application/json")
+		if i == 2 {
+			plainReq.Header.Set("Accept", "application/problem+json;q=0, application/json")
+		}
+		plainRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(plainRec, plainReq)
+		if plainRec.Code != http.StatusOK || !strings.HasPrefix(plainRec.Header().Get("Content-Type"), "application/json") {
+			t.Fatalf("%s legacy status=%d ct=%q", path, plainRec.Code, plainRec.Header().Get("Content-Type"))
+		}
+		var vr verifyResponse
+		if err := json.Unmarshal(plainRec.Body.Bytes(), &vr); err != nil {
+			t.Fatalf("decode %s legacy verifyResponse: %v", path, err)
+		}
+		if vr.Success || vr.Reason != "missing_input_response" || len(vr.ErrorCodes) != 1 || vr.ErrorCodes[0] != "missing-input-response" {
+			t.Fatalf("%s unexpected legacy verifyResponse: %+v", path, vr)
+		}
+	}
+
+	// 2. agent_pow_required on /v1/siteverify with Accept: application/problem+json -> 403 pow-required.
+	{
+		passport, err := agentpass.SignPassport(priv, agentpass.PassportClaims{
+			Version:         1,
+			KeyID:           "prob-agent-k1",
+			JTI:             "jti_prob_pow",
+			AgentID:         "agt_prob",
+			AllowedSitekeys: []string{"wy_prob_strict"},
+			IssuedAt:        fixedNow.Add(-5 * time.Second).Unix(),
+			ExpiresAt:       fixedNow.Add(5 * time.Minute).Unix(),
+		})
+		if err != nil {
+			t.Fatalf("SignPassport: %v", err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/v1/siteverify", strings.NewReader(`{"secret":"sec_prob_strict"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", ContentTypeProblemJSON)
+		req.Header.Set(agentpass.HeaderAgentPass, passport)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden || rec.Header().Get("Content-Type") != ContentTypeProblemJSON {
+			t.Fatalf("agent_pow_required problem failed: code=%d ct=%q body=%s", rec.Code, rec.Header().Get("Content-Type"), rec.Body.String())
+		}
+		var pd ProblemDetail
+		_ = json.Unmarshal(rec.Body.Bytes(), &pd)
+		if pd.Type != "https://wuyan.org/probs/pow-required" || pd.Error != "agent_pow_required" ||
+			pd.Sitekey != "wy_prob_strict" || pd.IssueURL != "/v1/public/challenge/issue" ||
+			pd.RecommendedProvider != "wordyeah-pow-v2" || pd.WellKnownAgent != "/.well-known/wordyeah-agent.json" {
+			t.Fatalf("unexpected agent_pow_required ProblemDetail: %+v", pd)
+		}
+	}
+
+	// 3. Issue & Degrade RFC 9457 error types: origin-required, origin-not-allowed, origin-blocked, sitekey-suspended, missing-sitekey.
+	issueDegradeCases := []struct {
+		name     string
+		endpoint string
+		body     string
+		origin   string
+		wantCode int
+		wantType string
+		wantErr  string
+	}{
+		{
+			name:     "issue origin_required",
+			endpoint: "/v1/public/challenge/issue",
+			body:     `{"sitekey":"wy_prob_strict"}`,
+			origin:   "",
+			wantCode: http.StatusForbidden,
+			wantType: "https://wuyan.org/probs/origin-required",
+			wantErr:  "origin_required",
+		},
+		{
+			name:     "degrade origin_required",
+			endpoint: "/v1/degrade",
+			body:     `{"sitekey":"wy_prob_strict"}`,
+			origin:   "",
+			wantCode: http.StatusForbidden,
+			wantType: "https://wuyan.org/probs/origin-required",
+			wantErr:  "origin_required",
+		},
+		{
+			name:     "issue origin_not_allowed",
+			endpoint: "/v1/challenge",
+			body:     `{"sitekey":"wy_prob_strict"}`,
+			origin:   "https://other.example.net",
+			wantCode: http.StatusForbidden,
+			wantType: "https://wuyan.org/probs/origin-not-allowed",
+			wantErr:  "origin_not_allowed",
+		},
+		{
+			name:     "degrade origin_blocked",
+			endpoint: "/v1/public/challenge/degrade",
+			body:     `{"sitekey":"wy_prob_strict"}`,
+			origin:   "https://blocked.evil.invalid",
+			wantCode: http.StatusForbidden,
+			wantType: "https://wuyan.org/probs/origin-blocked",
+			wantErr:  "origin_blocked",
+		},
+		{
+			name:     "issue sitekey_suspended",
+			endpoint: "/v1/public/challenge/issue",
+			body:     `{"sitekey":"wy_prob_susp"}`,
+			origin:   "https://app.wuyan.org",
+			wantCode: http.StatusForbidden,
+			wantType: "https://wuyan.org/probs/sitekey-suspended",
+			wantErr:  "sitekey_suspended",
+		},
+		{
+			name:     "issue missing_sitekey 400 slug",
+			endpoint: "/v1/public/challenge/issue",
+			body:     `{}`,
+			origin:   "https://app.wuyan.org",
+			wantCode: http.StatusBadRequest,
+			wantType: "https://wuyan.org/probs/missing-sitekey",
+			wantErr:  "missing_sitekey",
+		},
+	}
+
+	for _, tc := range issueDegradeCases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, tc.endpoint, strings.NewReader(tc.body))
+			req.RemoteAddr = "203.0.113.10:50000"
+			req.Header.Set("Accept", ContentTypeProblemJSON)
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, req)
+			if rec.Code != tc.wantCode || rec.Header().Get("Content-Type") != ContentTypeProblemJSON {
+				t.Fatalf("got status=%d ct=%q body=%s, want %d %s", rec.Code, rec.Header().Get("Content-Type"), rec.Body.String(), tc.wantCode, ContentTypeProblemJSON)
+			}
+			var pd ProblemDetail
+			if err := json.Unmarshal(rec.Body.Bytes(), &pd); err != nil {
+				t.Fatalf("decode ProblemDetail: %v", err)
+			}
+			if pd.Type != tc.wantType || pd.Status != tc.wantCode || pd.Error != tc.wantErr || pd.Title == "" || pd.Instance != tc.endpoint {
+				t.Fatalf("unexpected ProblemDetail: %+v", pd)
+			}
+		})
+	}
+
+	// 4. Rate limit (HTTP 429) on /v1/public/challenge/issue with Retry-After header + retry_after field.
+	{
+		// RateLimitPerMinute is 1; exhaust burst on non-whitelisted IP 203.0.113.99, then assert 429 problem+json.
+		got429 := false
+		for attempt := 0; attempt < 20; attempt++ {
+			req := httptest.NewRequest(http.MethodPost, "/v1/public/challenge/issue", strings.NewReader(`{"sitekey":"wy_prob_strict"}`))
+			req.RemoteAddr = "203.0.113.99:51000"
+			req.Header.Set("Origin", "https://app.wuyan.org")
+			req.Header.Set("Accept", ContentTypeProblemJSON)
+			req.Header.Set("traceparent", validTrace)
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, req)
+			if rec.Code == http.StatusTooManyRequests {
+				got429 = true
+				if rec.Header().Get("Content-Type") != ContentTypeProblemJSON {
+					t.Fatalf("429 Content-Type=%q, want %s", rec.Header().Get("Content-Type"), ContentTypeProblemJSON)
+				}
+				retryHdr, err := strconv.Atoi(rec.Header().Get("Retry-After"))
+				if err != nil || retryHdr <= 0 {
+					t.Fatalf("expected positive Retry-After header on 429, got %q", rec.Header().Get("Retry-After"))
+				}
+				var pd ProblemDetail
+				if err := json.Unmarshal(rec.Body.Bytes(), &pd); err != nil {
+					t.Fatalf("decode 429 ProblemDetail: %v", err)
+				}
+				if pd.Type != "https://wuyan.org/probs/rate-limited" ||
+					pd.Status != http.StatusTooManyRequests ||
+					pd.Error != "rate_limited" ||
+					pd.Sitekey != "wy_prob_strict" ||
+					pd.RetryAfter != retryHdr ||
+					pd.TraceID != wantTraceID {
+					t.Fatalf("unexpected 429 ProblemDetail: %+v (Retry-After=%d)", pd, retryHdr)
+				}
+				break
+			}
+		}
+		if !got429 {
+			t.Fatalf("expected rate limiter to trigger HTTP 429 within 20 requests")
+		}
+
+		// Plain request from same rate-limited IP keeps legacy {"detail":"rate_limit_exceeded"} format.
+		plain429Req := httptest.NewRequest(http.MethodPost, "/v1/public/challenge/issue", strings.NewReader(`{"sitekey":"wy_prob_strict"}`))
+		plain429Req.RemoteAddr = "203.0.113.99:51000"
+		plain429Req.Header.Set("Origin", "https://app.wuyan.org")
+		plain429Rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(plain429Rec, plain429Req)
+		if plain429Rec.Code != http.StatusTooManyRequests || !strings.HasPrefix(plain429Rec.Header().Get("Content-Type"), "application/json") {
+			t.Fatalf("expected plain 429 application/json, got %d %q", plain429Rec.Code, plain429Rec.Header().Get("Content-Type"))
+		}
+		var legacyErr map[string]any
+		_ = json.Unmarshal(plain429Rec.Body.Bytes(), &legacyErr)
+		if legacyErr["detail"] != "rate_limit_exceeded" {
+			t.Fatalf("expected legacy detail=rate_limit_exceeded, got %+v", legacyErr)
+		}
+	}
+}
+
+func TestW3CTraceparentValidationEchoAndInjectionDefense(t *testing.T) {
+	valid1 := "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+	valid2 := "00-00000000000000000000000000000001-0000000000000001-00"
+
+	for _, tc := range []struct {
+		in      string
+		wantID  string
+		wantOK  bool
+		comment string
+	}{
+		{valid1, "4bf92f3577b34da6a3ce929d0e0e4736", true, "canonical sampled v00"},
+		{valid2, "00000000000000000000000000000001", true, "minimal non-zero trace and parent with 00 flags"},
+		{"", "", false, "empty"},
+		{"01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", "", false, "unsupported version 01"},
+		{"ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", "", false, "invalid version ff"},
+		{"00-00000000000000000000000000000000-00f067aa0ba902b7-01", "", false, "all-zero trace-id"},
+		{"00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01", "", false, "all-zero parent-id"},
+		{"00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01", "", false, "uppercase trace-id"},
+		{"00-4bf92f3577b34da6a3ce929d0e0e4736-00F067AA0BA902B7-01", "", false, "uppercase parent-id"},
+		{"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0A", "", false, "uppercase flags"},
+		{"00-4bf92f3577b34da6a3ce929d0e0e473g-00f067aa0ba902b7-01", "", false, "non-hex char"},
+		{"00_4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", "", false, "wrong separator"},
+		{" " + valid1, "", false, "leading space"},
+		{valid1 + " ", "", false, "trailing space"},
+		{valid1[:54], "", false, "too short (54 bytes)"},
+		{valid1 + "0", "", false, "too long (56 bytes)"},
+		{valid1[:53] + "\r\n", "", false, "55-byte CRLF injection"},
+		{valid1[:53] + "\x000", "", false, "55-byte NUL control byte"},
+		{valid1 + "\r\nX-Injected: pwned", "", false, "CRLF header splitting payload"},
+		{strings.Repeat("a", 4096), "", false, "oversized header"},
+	} {
+		gotTP, gotID, ok := parseValidTraceparent(tc.in)
+		if ok != tc.wantOK || gotID != tc.wantID || (ok && gotTP != tc.in) {
+			t.Fatalf("parseValidTraceparent(%s: %q) = (%q, %q, %v), want ok=%v id=%q",
+				tc.comment, tc.in, gotTP, gotID, ok, tc.wantOK, tc.wantID)
+		}
+	}
+
+	// Verify 0 heap allocations on parseValidTraceparent hot path.
+	allocs := testing.AllocsPerRun(100, func() {
+		_, _, _ = parseValidTraceparent(valid1)
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs/op in parseValidTraceparent, got %v", allocs)
+	}
+
+	srv, ms := newTestServer(t, "test-hmac-traceparent", nil)
+	defer ms.Close()
+
+	// 1. Valid traceparent echoed verbatim on HTTP response headers.
+	{
+		req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+		req.Header.Set("traceparent", valid1)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if got := rec.Header().Get("traceparent"); got != valid1 {
+			t.Fatalf("expected echoed traceparent %q, got %q", valid1, got)
+		}
+	}
+
+	// 2. Invalid / all-zero / CRLF-injected / duplicate traceparent headers silently ignored & omitted from ProblemDetail.
+	badInputs := [][]string{
+		{"00-00000000000000000000000000000000-00f067aa0ba902b7-01"},
+		{"00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01"},
+		{"00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01"},
+		{valid1 + "\r\nX-Injected: 1"},
+		{valid1[:53] + "\r\n"},
+		{valid1, valid2}, // Multiple traceparent headers must be ignored
+	}
+	for _, vals := range badInputs {
+		req := httptest.NewRequest(http.MethodPost, "/v1/public/challenge/issue", strings.NewReader(`{}`))
+		req.Header.Set("Accept", ContentTypeProblemJSON)
+		req.Header["Traceparent"] = vals
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if got := rec.Header().Get("traceparent"); got != "" {
+			t.Fatalf("expected invalid traceparent %v to be dropped, got echoed %q", vals, got)
+		}
+		if gotInj := rec.Header().Get("X-Injected"); gotInj != "" {
+			t.Fatalf("header injection succeeded for %v!", vals)
+		}
+		var pd ProblemDetail
+		if err := json.Unmarshal(rec.Body.Bytes(), &pd); err != nil {
+			t.Fatalf("decode ProblemDetail: %v", err)
+		}
+		if pd.TraceID != "" {
+			t.Fatalf("expected empty trace_id for invalid traceparent %v, got %q", vals, pd.TraceID)
 		}
 	}
 }

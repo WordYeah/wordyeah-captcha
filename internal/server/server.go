@@ -54,6 +54,14 @@ type UsageRecorder interface {
 	RecordEscalated(sitekey string, now time.Time)
 }
 
+type agentVerifiedRecorder interface {
+	RecordAgentVerifiedAt(sitekey string, now time.Time)
+}
+
+type solveAnomalyRecorder interface {
+	RecordSolveAnomalyAt(sitekey string, now time.Time)
+}
+
 type usageHolder struct {
 	rec UsageRecorder
 }
@@ -63,6 +71,8 @@ type Server struct {
 	cfg            *config.Config
 	runtime        atomic.Pointer[controlplane.RuntimeState]
 	usage          atomic.Pointer[usageHolder]
+	dirMu          sync.RWMutex
+	dirClient      *agentpass.DirectoryClient
 	challenge      *wycrypto.Service
 	store          store.ReplayStore
 	limiter        *adaptive.Limiter
@@ -71,6 +81,7 @@ type Server struct {
 	metrics        *metrics.Registry
 	nowFunc        func() time.Time
 	mux            *http.ServeMux
+	handler        http.Handler
 	widget         widgetAsset
 	issuedMu       sync.Mutex
 	issuedSitekeys map[string]issuedSitekeyEntry
@@ -87,6 +98,7 @@ func New(cfg *config.Config, challengeSvc *wycrypto.Service, replayStore store.R
 
 	s := &Server{
 		cfg:            cfg,
+		dirClient:      agentpass.NewDirectoryClient(),
 		challenge:      challengeSvc,
 		store:          replayStore,
 		limiter:        limiter,
@@ -100,7 +112,22 @@ func New(cfg *config.Config, challengeSvc *wycrypto.Service, replayStore store.R
 	s.runtime.Store(controlplane.NewStaticState(cfg.Sitekeys))
 	s.widget = s.buildWidgetAsset()
 	s.registerRoutes()
+	s.handler = s.wrapTraceparent(s.mux)
 	return s
+}
+
+// SetDirectoryClient overrides the federated RFC 9421 directory client (used for testing).
+func (s *Server) SetDirectoryClient(dc *agentpass.DirectoryClient) {
+	s.dirMu.Lock()
+	s.dirClient = dc
+	s.dirMu.Unlock()
+}
+
+func (s *Server) getDirectoryClient() *agentpass.DirectoryClient {
+	s.dirMu.RLock()
+	dc := s.dirClient
+	s.dirMu.RUnlock()
+	return dc
 }
 
 // AutoPilot returns the server's EWMA Auto-Pilot adaptive defense engine.
@@ -151,9 +178,21 @@ func (s *Server) getUsage() UsageRecorder {
 	return h.rec
 }
 
-// Handler returns the root http.Handler.
+// Handler returns the root http.Handler wrapped with lightweight W3C traceparent validation.
 func (s *Server) Handler() http.Handler {
-	return s.mux
+	if s.handler != nil {
+		return s.handler
+	}
+	return s.wrapTraceparent(s.mux)
+}
+
+func (s *Server) wrapTraceparent(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if tp, _, ok := extractValidTraceparent(r); ok {
+			w.Header().Set(HeaderTraceparent, tp)
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 type healthResponse struct {
@@ -516,7 +555,7 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method != http.MethodPost {
-		writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed")
+		writeNegotiatedError(w, r, http.StatusMethodNotAllowed, "method_not_allowed")
 		return
 	}
 	start := time.Now()
@@ -524,22 +563,18 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 
 	var req issueRequest
 	if status, errMsg := readLimitedJSONStruct(r, &req); errMsg != "" {
-		writeJSONError(w, status, errMsg)
+		writeNegotiatedError(w, r, status, errMsg)
 		return
 	}
 	sitekey := strings.TrimSpace(req.Sitekey)
 	if sitekey == "" {
-		writeJSONError(w, http.StatusBadRequest, "missing_sitekey")
+		writeNegotiatedError(w, r, http.StatusBadRequest, "missing_sitekey")
 		return
 	}
 
 	sk, _, errCode, isPolicyErr := s.requireSitekeyAndOrigin(r, sitekey)
 	if errCode != "" {
-		if isPolicyErr {
-			writePolicyJSONError(w, http.StatusForbidden, errCode)
-		} else {
-			writeJSONError(w, http.StatusForbidden, errCode)
-		}
+		writeNegotiatedSitekeyError(w, r, http.StatusForbidden, errCode, sitekey, isPolicyErr)
 		return
 	}
 	applyCORSHeaders(w, r, sk)
@@ -562,6 +597,18 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 			rec.RecordRateLimited(sk.Sitekey, now)
 		}
 		w.Header().Set("Retry-After", strconv.Itoa(decision.RetryAfterSec))
+		if wantsProblemJSON(r) {
+			writeProblemJSON(w, r, ProblemDetail{
+				Type:       problemTypeURI("rate_limited"),
+				Title:      problemTitle("rate_limited", http.StatusTooManyRequests),
+				Status:     http.StatusTooManyRequests,
+				Detail:     "rate_limit_exceeded",
+				Error:      "rate_limited",
+				Sitekey:    sk.Sitekey,
+				RetryAfter: decision.RetryAfterSec,
+			})
+			return
+		}
 		writeJSONError(w, http.StatusTooManyRequests, "rate_limit_exceeded")
 		return
 	}
@@ -608,6 +655,10 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 		PayloadHash: req.PayloadHash,
 	})
 	if err != nil {
+		if wantsProblemJSON(r) {
+			writeRequestProblemError(w, r, http.StatusBadRequest, "unsupported_provider", sk.Sitekey)
+			return
+		}
 		writeJSONError(w, http.StatusBadRequest, "unsupported_provider")
 		return
 	}
@@ -651,28 +702,24 @@ func (s *Server) handleDegrade(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method != http.MethodPost {
-		writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed")
+		writeNegotiatedError(w, r, http.StatusMethodNotAllowed, "method_not_allowed")
 		return
 	}
 
 	var req degradeRequest
 	if status, errMsg := readLimitedJSONStruct(r, &req); errMsg != "" {
-		writeJSONError(w, status, errMsg)
+		writeNegotiatedError(w, r, status, errMsg)
 		return
 	}
 	sitekey := strings.TrimSpace(req.Sitekey)
 	if sitekey == "" {
-		writeJSONError(w, http.StatusBadRequest, "missing_sitekey")
+		writeNegotiatedError(w, r, http.StatusBadRequest, "missing_sitekey")
 		return
 	}
 
 	sk, _, errCode, isPolicyErr := s.requireSitekeyAndOrigin(r, sitekey)
 	if errCode != "" {
-		if isPolicyErr {
-			writePolicyJSONError(w, http.StatusForbidden, errCode)
-		} else {
-			writeJSONError(w, http.StatusForbidden, errCode)
-		}
+		writeNegotiatedSitekeyError(w, r, http.StatusForbidden, errCode, sitekey, isPolicyErr)
 		return
 	}
 	applyCORSHeaders(w, r, sk)

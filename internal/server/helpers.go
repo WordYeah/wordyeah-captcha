@@ -68,7 +68,7 @@ func (s *Server) handlePreflight(w http.ResponseWriter, r *http.Request) {
 	}
 	st := s.loadRuntime()
 	if st.IsOriginBlocked(origin, "") || st.IsCIDRBlocked(s.cfg.ExtractClientIP(r)) {
-		writePolicyJSONError(w, http.StatusForbidden, "origin_blocked")
+		writeNegotiatedSitekeyError(w, r, http.StatusForbidden, "origin_blocked", "", true)
 		return
 	}
 	for _, sk := range st.Sitekeys {
@@ -99,6 +99,9 @@ func (s *Server) requireSitekeyAndOrigin(r *http.Request, sitekey string) (confi
 	}
 	if st.IsCIDRBlocked(s.cfg.ExtractClientIP(r)) {
 		return config.SitekeyConfig{}, "", "origin_blocked", true
+	}
+	if sk.RequireOrigin && strings.TrimSpace(r.Header.Get("Origin")) == "" && strings.TrimSpace(r.Header.Get("Referer")) == "" {
+		return config.SitekeyConfig{}, "", "origin_required", true
 	}
 	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Origin")), "null") {
 		return config.SitekeyConfig{}, "", "origin_not_allowed", false
