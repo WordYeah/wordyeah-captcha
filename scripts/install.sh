@@ -11,6 +11,7 @@ VERSION_EXPLICIT=0
 MIRROR="${WORDYEAH_MIRROR:-auto}"
 CN_BASE_URL="${WORDYEAH_CN_BASE_URL:-https://feicode.com/wordyeah}"
 GLOBAL_BASE_URL="${WORDYEAH_GLOBAL_BASE_URL:-https://github.com/wordyeah}"
+EDGE_BASE_URL="${WORDYEAH_EDGE_BASE_URL:-https://wuyan.org/releases}"
 CUSTOM_MIRROR_URL="${WORDYEAH_MIRROR_URL:-}"
 FROM_FILE=""
 PREFIX="/usr/local/bin"
@@ -411,16 +412,27 @@ select_mirror_and_fetch_sums() {
         return 0
     fi
 
-    # auto 模式: 2 秒快速探测 CN 源 SHA256SUMS.txt 是否 HTTP 200
-    log_info "正在探测 CN 源可达性 (超时 2 秒): ${CN_BASE_URL}"
-    if fetch_sums_from_base "$CN_BASE_URL" "$repo_name" "$ver_tag" "$sums_out" 2 2; then
+    # auto 模式: 快速探测 CN 源 SHA256SUMS.txt 是否 HTTP 200 (连接 2s / 含 302 跳转总计 4s)
+    log_info "正在探测 CN 源可达性 (连接超时 2 秒): ${CN_BASE_URL}"
+    if fetch_sums_from_base "$CN_BASE_URL" "$repo_name" "$ver_tag" "$sums_out" 2 4; then
         log_info "CN 源探测可达 (HTTP 200)，直连 CN 源下载"
         return 0
     fi
 
     log_warn "CN 源不可达或返回非 200 状态 (${LAST_HTTP_CODE:-timeout})，自动切换至 Global 源: ${GLOBAL_BASE_URL}"
-    fetch_sums_from_base "$GLOBAL_BASE_URL" "$repo_name" "$ver_tag" "$sums_out" 5 20 || \
-        die "CN 源与 Global 源均无法获取 SHA256SUMS.txt"
+    if fetch_sums_from_base "$GLOBAL_BASE_URL" "$repo_name" "$ver_tag" "$sums_out" 3 8; then
+        return 0
+    fi
+
+    if [ -n "$EDGE_BASE_URL" ]; then
+        EDGE_BASE_URL="${EDGE_BASE_URL%/}"
+        log_warn "Global 源返回 (${LAST_HTTP_CODE:-timeout})，自动切换至官方分发源: ${EDGE_BASE_URL}"
+        if fetch_sums_from_base "$EDGE_BASE_URL" "$repo_name" "$ver_tag" "$sums_out" 5 20; then
+            return 0
+        fi
+    fi
+
+    die "CN 源、Global 源与官方分发源均无法获取 SHA256SUMS.txt"
 }
 
 compute_sha256() {
