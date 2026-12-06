@@ -1,0 +1,117 @@
+# WordYeah v0.9.2 All-in-One Self-Hosted Quickstart Compose
+# Pairs wordyeah-console (:8081, embedded SPA UI) with wordyeah-captcha (:8080)
+# over an internal Docker network using shared snapshot sync credentials.
+
+services:
+  wordyeah-console:
+    image: ${WORDYEAH_CONSOLE_IMAGE:-ghcr.io/wordyeah/wordyeah-console:v0.9.2}
+    ports:
+      - "${WORDYEAH_CONSOLE_PORT:-8081}:8080"
+    environment:
+      WORDYEAH_LISTEN_ADDR: ":8080"
+      WORDYEAH_DATA_DIR: "/var/lib/wordyeah-console"
+      WORDYEAH_PUBLIC_URL: "${WORDYEAH_PUBLIC_URL:-http://localhost:8081}"
+      WORDYEAH_COOKIE_SECURE: "${WORDYEAH_COOKIE_SECURE:-false}"
+      WORDYEAH_DEV_AUTH: "false"
+      WORDYEAH_SESSION_SECRET: "${WORDYEAH_SESSION_SECRET:?run bash init-env.sh first}"
+      WORDYEAH_SYNC_TOKEN: "${WORDYEAH_SYNC_TOKEN:?run bash init-env.sh first}"
+      WORDYEAH_SYNC_HMAC_SECRET: "${WORDYEAH_SYNC_HMAC_SECRET:?run bash init-env.sh first}"
+      WORDYEAH_ADMIN_EMAIL: "${WORDYEAH_ADMIN_EMAIL:-admin@example.com}"
+      WORDYEAH_ADMIN_EMAILS: "${WORDYEAH_ADMIN_EMAIL:-admin@example.com}"
+      WORDYEAH_ADMIN_PASSWORD_HASH: "${WORDYEAH_ADMIN_PASSWORD_HASH:-}"
+      WORDYEAH_OIDC_CLIENT_ID: "${WORDYEAH_OIDC_CLIENT_ID:-}"
+      WORDYEAH_OIDC_CLIENT_SECRET: "${WORDYEAH_OIDC_CLIENT_SECRET:-}"
+      WORDYEAH_OIDC_ISSUER: "${WORDYEAH_OIDC_ISSUER:-}"
+    volumes:
+      - wordyeah-console-data:/var/lib/wordyeah-console
+    user: "65532:65532"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["/wordyeah-console", "-healthcheck"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    restart: unless-stopped
+    networks:
+      - wordyeah-internal
+
+  wordyeah-captcha:
+    image: ${WORDYEAH_CAPTCHA_IMAGE:-ghcr.io/wordyeah/wordyeah-captcha:v0.9.2}
+    depends_on:
+      wordyeah-console:
+        condition: service_healthy
+    ports:
+      - "${WORDYEAH_CAPTCHA_PORT:-8080}:8080"
+    environment:
+      WORDYEAH_BIND: "0.0.0.0:8080"
+      WORDYEAH_HMAC_SECRET: "${WORDYEAH_CAPTCHA_HMAC_SECRET:?run bash init-env.sh first}"
+      WORDYEAH_TRUSTED_PROXIES: "${WORDYEAH_TRUSTED_PROXIES:-127.0.0.1,::1,172.16.0.0/12}"
+      WORDYEAH_STORE_PATH: "/data/replay.journal"
+      WORDYEAH_REDIS_ADDR: "${WORDYEAH_REDIS_ADDR:-}"
+      WORDYEAH_REDIS_PASSWORD: "${WORDYEAH_REDIS_PASSWORD:-}"
+      WORDYEAH_CONTROL_PLANE_URL: "http://wordyeah-console:8080"
+      WORDYEAH_CONTROL_PLANE_TOKEN: "${WORDYEAH_SYNC_TOKEN:?run bash init-env.sh first}"
+      WORDYEAH_CONTROL_PLANE_HMAC_SECRET: "${WORDYEAH_SYNC_HMAC_SECRET:?run bash init-env.sh first}"
+      WORDYEAH_CONTROL_PLANE_NODE_ID: "${WORDYEAH_NODE_ID:-quickstart-edge-1}"
+      WORDYEAH_CONTROL_PLANE_REGION: "${WORDYEAH_REGION:-local}"
+      WORDYEAH_CONTROL_PLANE_SYNC_INTERVAL: "${WORDYEAH_SYNC_INTERVAL:-15s}"
+      WORDYEAH_CONTROL_PLANE_CACHE_PATH: "/data/controlplane-snapshot.json"
+    volumes:
+      - wordyeah-captcha-data:/data
+    user: "65532:65532"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["/wordyeah-captcha", "-healthcheck"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    restart: unless-stopped
+    networks:
+      - wordyeah-internal
+
+  redis:
+    image: redis:7-alpine
+    profiles:
+      - redis
+    command:
+      - redis-server
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --dir
+      - /data
+    volumes:
+      - wordyeah-redis-data:/data
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+    restart: unless-stopped
+    networks:
+      - wordyeah-internal
+
+networks:
+  wordyeah-internal:
+    driver: bridge
+
+volumes:
+  wordyeah-console-data:
+  wordyeah-captcha-data:
+  wordyeah-redis-data:

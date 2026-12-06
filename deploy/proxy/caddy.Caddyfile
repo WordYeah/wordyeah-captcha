@@ -1,25 +1,63 @@
-# WordYeah Captcha same-origin reverse proxy template for Caddy 2.
-# Public edge exposes ONLY /_challenge/{widget.js,issue,degrade}.
-# Verification and metrics endpoints return HTTP 404 on public interfaces.
+# WordYeah Captcha v0.9.2 same-origin reverse proxy template for Caddy 2.
+# Public edge exposes ONLY:
+#   - /_challenge/{widget.js,issue,degrade}
+#   - /.well-known/wordyeah-agent.json
+#   - /.well-known/http-message-signatures-directory
+# Internal control-plane/feedback routes (/internal/*), private verification
+# endpoints, and /metrics return HTTP 404 on public interfaces.
 
 captcha.example.com {
-    @blocked_private path /_challenge/verify /v1/siteverify /v1/public/challenge/verify /metrics
+    @blocked_private path /internal /internal/* /_challenge/verify /v1/siteverify /v1/verify /v1/public/challenge/verify /metrics
     respond @blocked_private 404
+
+    # AI Agent capability discovery document (v0.9.2 open standard).
+    handle /.well-known/wordyeah-agent.json {
+        reverse_proxy 127.0.0.1:18765 {
+            header_up Host {http.request.hostport}
+            header_up X-Real-IP {remote_host}
+            header_up traceparent {>traceparent}
+        }
+        header Cache-Control "public, max-age=300"
+        header X-Content-Type-Options "nosniff"
+    }
+
+    # RFC 9421 / Web Bot Auth Ed25519 public key directory.
+    handle /.well-known/http-message-signatures-directory {
+        reverse_proxy 127.0.0.1:18765 {
+            header_up Host {http.request.hostport}
+            header_up X-Real-IP {remote_host}
+            header_up traceparent {>traceparent}
+        }
+        header Cache-Control "public, max-age=300"
+        header X-Content-Type-Options "nosniff"
+    }
 
     handle /_challenge/widget.js {
         rewrite * /v1/public/widget.js
-        reverse_proxy 127.0.0.1:18765
+        reverse_proxy 127.0.0.1:18765 {
+            header_up Host {http.request.hostport}
+            header_up traceparent {>traceparent}
+        }
         header Cache-Control "public, max-age=3600"
         header X-Content-Type-Options "nosniff"
     }
 
+    # Preserves W3C traceparent, RFC 9421 HTTP Message Signatures, Agent Passport,
+    # and IETF Privacy Pass Authorization headers end-to-end.
     handle /_challenge/issue {
         request_body {
             max_size 32KB
         }
         rewrite * /v1/public/challenge/issue
         reverse_proxy 127.0.0.1:18765 {
+            header_up Host {http.request.hostport}
             header_up X-Real-IP {remote_host}
+            header_up traceparent {>traceparent}
+            header_up Signature {>Signature}
+            header_up Signature-Input {>Signature-Input}
+            header_up Signature-Agent {>Signature-Agent}
+            header_up X-WordYeah-Agent-Pass {>X-WordYeah-Agent-Pass}
+            header_up Authorization {>Authorization}
         }
         header Cache-Control "no-store"
     }
@@ -30,7 +68,14 @@ captcha.example.com {
         }
         rewrite * /v1/public/challenge/degrade
         reverse_proxy 127.0.0.1:18765 {
+            header_up Host {http.request.hostport}
             header_up X-Real-IP {remote_host}
+            header_up traceparent {>traceparent}
+            header_up Signature {>Signature}
+            header_up Signature-Input {>Signature-Input}
+            header_up Signature-Agent {>Signature-Agent}
+            header_up X-WordYeah-Agent-Pass {>X-WordYeah-Agent-Pass}
+            header_up Authorization {>Authorization}
         }
         header Cache-Control "no-store"
     }
