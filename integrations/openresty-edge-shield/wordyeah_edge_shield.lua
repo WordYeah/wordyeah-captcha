@@ -511,6 +511,50 @@ local ASN_RISK_SCORES = {
     high = 35,
 }
 
+local EDGE_ASN_RISK_SCORES = {
+    low = 0,
+    medium = 20,
+    datacenter = 35,
+    high = 45,
+}
+
+local AGENT_PASS_PREFIX = "wy_ap_v1."
+
+-- Detects verified-agent authentication headers (WordYeah Agent Passport or RFC 9421).
+-- Returns (true, "agent_passport" | "rfc9421") when syntactically valid credentials
+-- are present so OpenResty forwards the request directly to origin /siteverify.
+function M.detect_agent_auth(headers, ctx)
+    ctx = ctx or {}
+    local agent_pass = ctx.agent_pass
+    if agent_pass == nil then
+        agent_pass = get_header(headers, "X-WordYeah-Agent-Pass")
+    else
+        agent_pass = trim(tostring(agent_pass))
+    end
+    if agent_pass ~= "" and starts_with(agent_pass, AGENT_PASS_PREFIX)
+        and #agent_pass > #AGENT_PASS_PREFIX and not find(agent_pass, "%s") then
+        return true, "agent_passport"
+    end
+
+    local sig_input = ctx.signature_input
+    if sig_input == nil then
+        sig_input = get_header(headers, "Signature-Input")
+    else
+        sig_input = trim(tostring(sig_input))
+    end
+    local sig = ctx.signature
+    if sig == nil then
+        sig = get_header(headers, "Signature")
+    else
+        sig = trim(tostring(sig))
+    end
+    if sig_input ~= "" and sig ~= "" then
+        return true, "rfc9421"
+    end
+
+    return false, nil
+end
+
 local function normalize_asn(raw)
     if raw == nil then return "" end
     local s = trim(tostring(raw))
@@ -526,6 +570,61 @@ local function has_any_marker(val, markers)
         if find(lv, markers[i], 1, true) then
             return true
         end
+    end
+    return false
+end
+
+local function is_modern_browser_ua(ua, markers)
+    if type(ua) ~= "string" or ua == "" then
+        return false
+    end
+    local lv = lower(ua)
+    if has_any_marker(lv, markers or M.DEFAULT_AUTOMATION_MARKERS) then
+        return false
+    end
+    if has_any_marker(lv, M.DEFAULT_SEARCH_BOT_MARKERS) then
+        return false
+    end
+    return find(lv, "chrome/", 1, true) ~= nil
+        or find(lv, "crios/", 1, true) ~= nil
+        or find(lv, "edg/", 1, true) ~= nil
+        or find(lv, "firefox/", 1, true) ~= nil
+        or find(lv, "fxios/", 1, true) ~= nil
+        or find(lv, "safari/", 1, true) ~= nil
+end
+
+-- Inspects a FoxIO JA4 TLS client fingerprint (e.g. "t13d1516h2_8daaf6152771_e5627efa2ab1")
+-- and returns true when it exhibits legacy TLS (t12/t11/t10) or script/non-browser stack traits.
+local function is_non_browser_ja4(ja4)
+    if type(ja4) ~= "string" then
+        return false
+    end
+    local lv = lower(trim(ja4))
+    if lv == "" then
+        return false
+    end
+    if starts_with(lv, "t12") or starts_with(lv, "t11") or starts_with(lv, "t10")
+        or starts_with(lv, "ts3") or starts_with(lv, "d12") or starts_with(lv, "q12") then
+        return true
+    end
+    if find(lv, "script", 1, true) or find(lv, "python", 1, true)
+        or find(lv, "curl", 1, true) or find(lv, "golang", 1, true)
+        or find(lv, "go-http", 1, true) or find(lv, "openssl", 1, true) then
+        return true
+    end
+
+    local proto, ver, sni, ciphers_s, exts_s, alpn =
+        match(lv, "^([tqd])(%d%d)([di])(%d%d)(%d%d)([a-z0-9][a-z0-9])")
+    if not proto then
+        return true
+    end
+    if ver ~= "13" or sni ~= "d" or alpn == "00" then
+        return true
+    end
+    local ciphers = tonumber(ciphers_s) or 0
+    local exts = tonumber(exts_s) or 0
+    if ciphers < 8 or exts < 8 then
+        return true
     end
     return false
 end
@@ -631,25 +730,150 @@ function M.compute_risk(opts)
     }
 end
 
+-- Pure-Lua JA4/ASN & Agent-aware L1.5 edge risk scorer for CyberCDN / OpenResty.
+-- Returns { score = 0..100, asn_risk = "low"|"medium"|"datacenter"|"high",
+--           signals = {...}, agent_bypass = bool, auth_method = string|nil }.
+function M.compute_edge_risk(ctx)
+    ctx = ctx or {}
+    local n = get_ngx(ctx)
+    local vars = ctx.var or (n and n.var) or {}
+    local headers = ctx.headers
+    if type(headers) ~= "table" then
+        headers = {}
+        if n and n.req and n.req.get_headers then
+            headers = n.req.get_headers(100) or {}
+        end
+    end
+
+    local asn_risk = nil
+    if ctx.asn_risk and VALID_ASN_RISKS[lower(tostring(ctx.asn_risk))] then
+        asn_risk = lower(tostring(ctx.asn_risk))
+    else
+        local raw_asn = ctx.asn
+        if raw_asn == nil then
+            local asn_var = ctx.asn_var
+            if asn_var and vars[asn_var] then
+                raw_asn = vars[asn_var]
+            else
+                raw_asn = vars.geoip2_data_asn or vars.geoip_asn or vars.wordyeah_asn or ""
+            end
+        end
+        asn_risk = M.resolve_asn_risk(raw_asn, ctx)
+    end
+
+    if ctx.allow_agent_pass ~= false then
+        local is_agent, agent_method = M.detect_agent_auth(headers, ctx)
+        if is_agent then
+            return {
+                score = 0,
+                asn_risk = asn_risk,
+                signals = { "agent_" .. agent_method },
+                agent_bypass = true,
+                auth_method = agent_method,
+            }
+        end
+    end
+
+    local score = 0
+    local signals = {}
+
+    local ua = ctx.ua or ctx.user_agent or get_header(headers, "User-Agent")
+    ua = trim(tostring(ua or ""))
+    local sec_ch_ua = trim(tostring(ctx.sec_ch_ua or get_header(headers, "Sec-Ch-Ua") or ""))
+    local accept_lang = trim(tostring(ctx.accept_language or get_header(headers, "Accept-Language") or ""))
+    local sec_fetch_mode = trim(tostring(ctx.sec_fetch_mode or get_header(headers, "Sec-Fetch-Mode") or ""))
+    local proto = tostring(ctx.protocol or vars.server_protocol or "")
+
+    local ja4 = ctx.ja4
+    if ja4 == nil then
+        ja4 = vars.ssl_ja4 or vars.http_ssl_ja4 or vars.wordyeah_ja4 or vars.ja4 or get_header(headers, "X-SSL-JA4") or ""
+    end
+    ja4 = trim(tostring(ja4 or ""))
+
+    local markers = ctx.automation_markers or M.DEFAULT_AUTOMATION_MARKERS
+    local has_auto = has_any_marker(ua, markers) or has_any_marker(sec_ch_ua, markers)
+    local modern_browser = is_modern_browser_ua(ua, markers)
+
+    if ua == "" then
+        score = score + 25
+        signals[#signals + 1] = "missing_ua"
+    elseif has_auto then
+        score = score + 40
+        signals[#signals + 1] = "automation_ua"
+    end
+
+    if ja4 ~= "" and (modern_browser or has_auto) and is_non_browser_ja4(ja4) then
+        score = score + 40
+        signals[#signals + 1] = "ja4_ua_mismatch"
+    end
+
+    if modern_browser and (accept_lang == "" or sec_fetch_mode == "") then
+        score = score + 20
+        signals[#signals + 1] = "missing_browser_headers"
+    end
+
+    if proto == "HTTP/1.0" then
+        score = score + 20
+        signals[#signals + 1] = "http_1_0"
+    end
+
+    local asn_delta = EDGE_ASN_RISK_SCORES[asn_risk] or 0
+    if asn_delta > 0 then
+        score = score + asn_delta
+        signals[#signals + 1] = "asn_" .. asn_risk
+    end
+
+    if score < 0 then score = 0 end
+    if score > 100 then score = 100 end
+
+    return {
+        score = floor(score),
+        asn_risk = asn_risk,
+        signals = signals,
+        agent_bypass = false,
+    }
+end
+
 -- Computes L1.5 edge risk and injects upstream headers for wordyeah-captcha.
 -- Strips any client-spoofed headers first. Never stores visitor PII.
 function M.inject_risk_headers(opts)
     opts = opts or {}
     local n = get_ngx(opts)
-    local result = M.compute_risk(opts)
+    local result
+    if opts.use_edge_risk == true or opts.ja4 ~= nil then
+        result = M.compute_edge_risk(opts)
+    else
+        result = M.compute_risk(opts)
+    end
 
-    if n and n.req then
-        if n.req.clear_header then
-            n.req.clear_header("X-WordYeah-Risk-Score")
-            n.req.clear_header("X-WordYeah-ASN-Risk")
+    if n then
+        if n.req then
+            if n.req.clear_header then
+                n.req.clear_header("X-WordYeah-Risk-Score")
+                n.req.clear_header("X-WordYeah-ASN-Risk")
+            end
+            if n.req.set_header then
+                n.req.set_header("X-WordYeah-Risk-Score", tostring(result.score))
+                n.req.set_header("X-WordYeah-ASN-Risk", result.asn_risk)
+            end
         end
-        if n.req.set_header then
-            n.req.set_header("X-WordYeah-Risk-Score", tostring(result.score))
-            n.req.set_header("X-WordYeah-ASN-Risk", result.asn_risk)
+        if type(n.var) == "table" then
+            if n.var.wordyeah_risk_score ~= nil then
+                n.var.wordyeah_risk_score = tostring(result.score)
+            end
+            if n.var.wordyeah_asn_risk ~= nil then
+                n.var.wordyeah_asn_risk = result.asn_risk
+            end
         end
     end
 
     return result
+end
+
+function M.inject_edge_risk_headers(opts)
+    opts = opts or {}
+    opts.use_edge_risk = true
+    return M.inject_risk_headers(opts)
 end
 
 -- ============================================================================
@@ -883,6 +1107,20 @@ function M.enforce_edge_clearance(opts)
     local bypassed, bypass_reason = check_bypass(uri, remote_addr, ua, opts)
     if bypassed then
         return { allowed = true, reason = bypass_reason }
+    end
+
+    -- 1b. Pass verified-format AI Agent credentials (X-WordYeah-Agent-Pass: wy_ap_v1.*
+    --     or RFC 9421 Signature-Input + Signature) directly to origin /siteverify
+    --     without trapping non-browser agents behind the HTML PoW interstitial.
+    if opts.allow_agent_pass ~= false then
+        local is_agent, agent_method = M.detect_agent_auth(headers, opts)
+        if is_agent then
+            return {
+                allowed = true,
+                reason = (agent_method == "rfc9421") and "bypass_rfc9421_signature" or "bypass_agent_passport",
+                auth_method = agent_method,
+            }
+        end
     end
 
     -- 2. Check whether this path is under protection.

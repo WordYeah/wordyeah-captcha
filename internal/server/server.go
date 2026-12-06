@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
@@ -66,6 +67,7 @@ type Server struct {
 	store          store.ReplayStore
 	limiter        *adaptive.Limiter
 	autoPilot      *adaptive.AutoPilot
+	feedback       *adaptive.FeedbackStore
 	metrics        *metrics.Registry
 	nowFunc        func() time.Time
 	mux            *http.ServeMux
@@ -89,6 +91,7 @@ func New(cfg *config.Config, challengeSvc *wycrypto.Service, replayStore store.R
 		store:          replayStore,
 		limiter:        limiter,
 		autoPilot:      adaptive.NewAutoPilot(adaptive.AutoPilotConfig{}),
+		feedback:       adaptive.NewFeedbackStore(),
 		metrics:        reg,
 		nowFunc:        func() time.Time { return time.Now().UTC() },
 		mux:            http.NewServeMux(),
@@ -103,6 +106,11 @@ func New(cfg *config.Config, challengeSvc *wycrypto.Service, replayStore store.R
 // AutoPilot returns the server's EWMA Auto-Pilot adaptive defense engine.
 func (s *Server) AutoPilot() *adaptive.AutoPilot {
 	return s.autoPilot
+}
+
+// FeedbackStore returns the server's zero-PII subnet feedback store.
+func (s *Server) FeedbackStore() *adaptive.FeedbackStore {
+	return s.feedback
 }
 
 // SetRuntimeState atomically replaces the active sitekey and blocklist snapshot.
@@ -222,6 +230,124 @@ func (s *Server) registerRoutes() {
 
 	s.mux.HandleFunc("/v1/public/challenge/degrade", s.handleDegrade)
 	s.mux.HandleFunc("/v1/degrade", s.handleDegrade)
+
+	// Authenticated internal content-safety subnet feedback loop
+	s.mux.HandleFunc("/internal/v1/risk/feedback", s.handleRiskFeedback)
+}
+
+type riskFeedbackRequest struct {
+	Prefix     string `json:"prefix"`
+	Reason     string `json:"reason"`
+	Severity   string `json:"severity"`
+	TTLSeconds int64  `json:"ttl_seconds"`
+}
+
+type riskFeedbackResponse struct {
+	Accepted         bool   `json:"accepted"`
+	NormalizedPrefix string `json:"normalized_prefix"`
+	RiskBoost        int    `json:"risk_boost"`
+	ActivePrefixes   int    `json:"active_prefixes"`
+}
+
+func (s *Server) handleRiskFeedback(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed")
+		return
+	}
+
+	buf := getJSONBuf()
+	defer putJSONBuf(buf)
+
+	raw, status, errMsg := readLimitedBodyInto(r, buf)
+	if errMsg != "" {
+		writeJSONError(w, status, errMsg)
+		return
+	}
+
+	hmacSecret := strings.TrimSpace(s.cfg.ControlPlane.HMACSecret)
+	if hmacSecret == "" {
+		hmacSecret = strings.TrimSpace(s.cfg.HMACSecret)
+	}
+	sigHeader := r.Header.Get(controlplane.SignatureHeader)
+	if strings.TrimSpace(sigHeader) == "" {
+		writeJSONError(w, http.StatusUnauthorized, "missing_signature")
+		return
+	}
+	if hmacSecret == "" || !controlplane.VerifySignature(hmacSecret, raw, sigHeader) {
+		writeJSONError(w, http.StatusUnauthorized, "invalid_signature")
+		return
+	}
+
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "empty_request_body")
+		return
+	}
+	if bytes.Equal(trimmed, []byte("null")) || trimmed[0] != '{' {
+		writeJSONError(w, http.StatusBadRequest, "invalid_json")
+		return
+	}
+
+	var req riskFeedbackRequest
+	if err := json.Unmarshal(trimmed, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_json")
+		return
+	}
+
+	rawPrefix := strings.TrimSpace(req.Prefix)
+	if rawPrefix == "" || !strings.Contains(rawPrefix, "/") {
+		writeJSONError(w, http.StatusBadRequest, "invalid_prefix")
+		return
+	}
+	parsedPrefix, err := netip.ParsePrefix(rawPrefix)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_prefix")
+		return
+	}
+	normPrefix, err := adaptive.NormalizeFeedbackPrefix(parsedPrefix)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_prefix")
+		return
+	}
+
+	var weight int
+	switch strings.ToLower(strings.TrimSpace(req.Severity)) {
+	case "low":
+		weight = 15
+	case "medium":
+		weight = 30
+	case "high":
+		weight = 45
+	default:
+		writeJSONError(w, http.StatusBadRequest, "invalid_severity")
+		return
+	}
+
+	if req.TTLSeconds < 0 {
+		writeJSONError(w, http.StatusBadRequest, "invalid_ttl")
+		return
+	}
+	ttl := 30 * time.Minute
+	if req.TTLSeconds > 0 {
+		if req.TTLSeconds > 86400 {
+			ttl = 24 * time.Hour
+		} else {
+			ttl = time.Duration(req.TTLSeconds) * time.Second
+		}
+	}
+
+	now := s.nowFunc()
+	if err := s.feedback.RecordPrefix(normPrefix, weight, ttl, now); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid_prefix")
+		return
+	}
+
+	writeJSON(w, http.StatusAccepted, riskFeedbackResponse{
+		Accepted:         true,
+		NormalizedPrefix: normPrefix.String(),
+		RiskBoost:        s.feedback.RiskBoost(normPrefix.Addr(), now),
+		ActivePrefixes:   s.feedback.ActiveCount(now),
+	})
 }
 
 func (s *Server) handleWellKnownAgent(w http.ResponseWriter, r *http.Request) {
@@ -418,7 +544,11 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 	}
 
 	trustedProxy := s.cfg.IsTrustedProxy(parseRemotePeerAddr(r.RemoteAddr))
-	assessment := adaptive.AssessRisk(r, decision.Tier, trustedProxy)
+	feedbackBoost := 0
+	if s.feedback != nil {
+		feedbackBoost = s.feedback.RiskBoost(clientIP, now)
+	}
+	assessment := adaptive.AssessRiskWithFeedback(r, decision.Tier, trustedProxy, feedbackBoost)
 	decision, riskTier := adaptive.ApplyRiskEscalation(
 		decision,
 		sk.MaxNumber,

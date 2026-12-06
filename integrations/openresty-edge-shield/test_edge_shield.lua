@@ -480,6 +480,141 @@ do
 end
 
 -- ============================================================================
+-- 5. JA4/ASN Edge Risk Scorer & Agent Passport / RFC 9421 Bypass
+-- ============================================================================
+
+-- 5a. Clean modern browser with valid TLS 1.3 JA4, Sec-Fetch-Mode & Accept-Language
+do
+    local risk = shield.compute_edge_risk({
+        ja4 = "t13d1516h2_8daaf6152771_e5627efa2ab1",
+        asn = "4134",
+        headers = {
+            ["User-Agent"] = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+            ["Accept-Language"] = "en-US,en;q=0.9",
+            ["Sec-Fetch-Mode"] = "cors",
+        },
+    })
+    assert_eq(risk.score, 0, "clean modern browser with TLS 1.3 h2 JA4 scores 0")
+    assert_eq(risk.asn_risk, "low", "residential ASN resolves to low")
+    assert_false(risk.agent_bypass, "normal browser is not agent_bypass")
+end
+
+-- 5b. JA4/UA mismatch: TLS 1.2 (t12) & minimal script JA4 claiming Chrome/Firefox/Safari UA (+40)
+do
+    local t12_risk = shield.compute_edge_risk({
+        ja4 = "t12d190900_9dc949149365_97f8aa674fd9",
+        headers = {
+            ["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+            ["Accept-Language"] = "en-US,en;q=0.9",
+            ["Sec-Fetch-Mode"] = "navigate",
+        },
+    })
+    assert_eq(t12_risk.score, 40, "t12 JA4 claiming modern Chrome UA adds +40")
+
+    local script_ja4_risk = shield.compute_edge_risk({
+        ja4 = "t13d030500_55b375c5d22e_a1b2c3d4e5f6",
+        headers = {
+            ["User-Agent"] = "Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0",
+            ["Accept-Language"] = "en-US",
+            ["Sec-Fetch-Mode"] = "cors",
+        },
+    })
+    assert_eq(script_ja4_risk.score, 40, "script TLS 1.3 JA4 (low cipher/ext + 00 ALPN) claiming Firefox UA adds +40")
+end
+
+-- 5c. Missing Accept-Language or Sec-Fetch-Mode on modern browser UA (+20) + datacenter/high ASN (+35 / +45)
+do
+    local dc_combo = shield.compute_edge_risk({
+        ja4 = "t12d190900_9dc949149365_97f8aa674fd9",
+        asn = "AS14061", -- DigitalOcean -> datacenter (+35)
+        headers = {
+            ["User-Agent"] = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) Version/17.4 Safari/605.1.15",
+            ["Accept-Language"] = "en-US",
+            -- missing Sec-Fetch-Mode -> +20
+        },
+    })
+    assert_eq(dc_combo.asn_risk, "datacenter", "AS14061 tagged as datacenter")
+    assert_eq(dc_combo.score, 95, "t12 (+40) + missing Sec-Fetch-Mode (+20) + datacenter (+35) == 95")
+
+    local high_asn = shield.compute_edge_risk({
+        asn = "64512",
+        asn_risk_map = { ["64512"] = "high" },
+        headers = {
+            ["User-Agent"] = "Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36",
+            ["Sec-Fetch-Mode"] = "cors",
+            -- missing Accept-Language -> +20
+        },
+    })
+    assert_eq(high_asn.asn_risk, "high", "custom high ASN tag")
+    assert_eq(high_asn.score, 65, "missing Accept-Language (+20) + high ASN (+45) == 65")
+end
+
+-- 5d. Agent Passport (wy_ap_v1.) & RFC 9421 bypass HTML PoW wall cleanly
+do
+    local mock_ap = new_mock_ngx({
+        headers = {
+            ["User-Agent"] = "WordYeah-ResearchAgent/1.0",
+            ["X-WordYeah-Agent-Pass"] = "wy_ap_v1.eyJhZ2VudF9pZCI6ImFndF8xIn0.c2lnbmF0dXJl",
+        },
+        var = {
+            uri = "/api/auth",
+            host = "example.com",
+            remote_addr = "159.89.10.20",
+            scheme = "https",
+            geoip2_data_asn = "AS14061",
+        },
+    })
+    local edge_ap = shield.compute_edge_risk({ ngx = mock_ap })
+    assert_true(edge_ap.agent_bypass, "compute_edge_risk flags valid wy_ap_v1. Agent Passport")
+    assert_eq(edge_ap.score, 0, "verified-format Agent Passport receives score 0")
+    assert_eq(edge_ap.asn_risk, "datacenter", "ASN risk still accurately reported for telemetry")
+
+    local gate_ap = shield.enforce_edge_clearance({
+        ngx = mock_ap,
+        secret = SECRET,
+        under_attack = true,
+        protected_paths = { "/api/auth" },
+    })
+    assert_true(gate_ap.allowed, "X-WordYeah-Agent-Pass bypasses HTML PoW interstitial")
+    assert_eq(gate_ap.reason, "bypass_agent_passport", "Agent Passport bypass reason")
+    assert_eq(mock_ap._exited_status(), nil, "ngx.exit not called for Agent Passport")
+
+    local mock_rfc = new_mock_ngx({
+        headers = {
+            ["User-Agent"] = "AutonomousCrawler/2.0",
+            ["Signature-Input"] = 'sig1=("@method" "@authority" "@path");created=1796400000;keyid="agt_key_1";alg="ed25519"',
+            ["Signature"] = "sig1=:dGVzdHNpZ25hdHVyZWJ5dGVz:",
+        },
+        var = { uri = "/wp-login.php", host = "example.com", remote_addr = "203.0.113.88", scheme = "https" },
+    })
+    local gate_rfc = shield.enforce_edge_clearance({
+        ngx = mock_rfc,
+        secret = SECRET,
+        under_attack = true,
+        protected_paths = { "/wp-login.php" },
+    })
+    assert_true(gate_rfc.allowed, "RFC 9421 signed request bypasses HTML PoW interstitial")
+    assert_eq(gate_rfc.reason, "bypass_rfc9421_signature", "RFC 9421 bypass reason")
+
+    -- Malformed X-WordYeah-Agent-Pass (missing wy_ap_v1. prefix) MUST NOT bypass PoW gate
+    local mock_fake_ap = new_mock_ngx({
+        headers = {
+            ["User-Agent"] = "SpoofBot/1.0",
+            ["X-WordYeah-Agent-Pass"] = "bearer_not_a_passport",
+        },
+        var = { uri = "/wp-login.php", host = "example.com", remote_addr = "203.0.113.89", scheme = "https" },
+    })
+    local fake_exit = shield.enforce_edge_clearance({
+        ngx = mock_fake_ap,
+        secret = SECRET,
+        under_attack = true,
+        protected_paths = { "/wp-login.php" },
+        challenge_status = 202,
+    })
+    assert_eq(fake_exit, 202, "malformed Agent Passport header is challenged by PoW gate")
+end
+
+-- ============================================================================
 -- Summary
 -- ============================================================================
 

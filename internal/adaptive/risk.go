@@ -55,6 +55,12 @@ type RiskAssessment struct {
 // from trusted edge hints, lightweight automation heuristics, and adaptive burst level.
 // It never rejects or blocks requests; callers use the result solely to escalate PoW difficulty.
 func AssessRisk(req *http.Request, burstLevel int, trustedProxy bool) RiskAssessment {
+	return AssessRiskWithFeedback(req, burstLevel, trustedProxy, 0)
+}
+
+// AssessRiskWithFeedback extends AssessRisk with an optional zero-PII subnet
+// feedback boost (0..50) from downstream content-safety or solve-anomaly signals.
+func AssessRiskWithFeedback(req *http.Request, burstLevel int, trustedProxy bool, feedbackBoost int) RiskAssessment {
 	score := 0
 
 	if req != nil {
@@ -103,6 +109,14 @@ func AssessRisk(req *http.Request, burstLevel int, trustedProxy bool) RiskAssess
 		score += 35
 	}
 
+	// Signal D: Temporary zero-PII subnet feedback boost (capped at 50).
+	if feedbackBoost > 0 {
+		if feedbackBoost > MaxFeedbackWeight {
+			feedbackBoost = MaxFeedbackWeight
+		}
+		score += feedbackBoost
+	}
+
 	if score < 0 {
 		score = 0
 	}
@@ -114,6 +128,12 @@ func AssessRisk(req *http.Request, burstLevel int, trustedProxy bool) RiskAssess
 		Score: score,
 		Tier:  scoreToRiskTier(score),
 	}
+}
+
+// IsSolveSpeedAnomalous reports whether a positive PoW solve duration (in ms)
+// is implausibly fast for browser execution at difficulty >= 4.
+func IsSolveSpeedAnomalous(difficulty int, solveMs int64) bool {
+	return difficulty >= 4 && solveMs > 0 && solveMs < 8
 }
 
 // ApplyRiskEscalation maps a passive RiskAssessment and sitekey grace_escalated flag

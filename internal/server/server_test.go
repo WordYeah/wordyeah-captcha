@@ -1500,3 +1500,215 @@ func TestAutoPilotEscalatesIssueUnderAttack(t *testing.T) {
 		}
 	}
 }
+
+func TestRiskFeedbackEndpointAndIssueEscalation(t *testing.T) {
+	srv, ms := newTestServer(t, "standalone-hmac-secret", nil)
+	defer ms.Close()
+
+	fixedNow := time.Date(2026, 12, 6, 9, 0, 0, 0, time.UTC)
+	srv.nowFunc = func() time.Time { return fixedNow }
+
+	// 1. Unsigned and bad-signature requests MUST be rejected with 401.
+	validBody := []byte(`{"prefix":"203.0.113.42/32","reason":"content_spam","severity":"high","ttl_seconds":1800}`)
+	{
+		unsignedReq := httptest.NewRequest(http.MethodPost, "/internal/v1/risk/feedback", bytes.NewReader(validBody))
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, unsignedReq)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for unsigned feedback request, got %d body=%s", rec.Code, rec.Body.String())
+		}
+
+		badSigReq := httptest.NewRequest(http.MethodPost, "/internal/v1/risk/feedback", bytes.NewReader(validBody))
+		badSigReq.Header.Set(controlplane.SignatureHeader, controlplane.SignPayload("wrong-secret", validBody))
+		recBad := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(recBad, badSigReq)
+		if recBad.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for bad signature, got %d body=%s", recBad.Code, recBad.Body.String())
+		}
+	}
+
+	// 2. Giant /0 and /8 blocks MUST be rejected with 400 even when properly signed.
+	for _, badBody := range []string{
+		`{"prefix":"0.0.0.0/0","reason":"content_spam","severity":"high","ttl_seconds":1800}`,
+		`{"prefix":"10.0.0.0/8","reason":"content_spam","severity":"medium","ttl_seconds":1800}`,
+		`{"prefix":"::/0","reason":"content_spam","severity":"high","ttl_seconds":1800}`,
+		`{"prefix":"2001:db8::/32","reason":"content_spam","severity":"low","ttl_seconds":1800}`,
+		`{"prefix":"203.0.113.0/24","reason":"content_spam","severity":"extreme","ttl_seconds":1800}`,
+	} {
+		raw := []byte(badBody)
+		req := httptest.NewRequest(http.MethodPost, "/internal/v1/risk/feedback", bytes.NewReader(raw))
+		req.Header.Set(controlplane.SignatureHeader, controlplane.SignPayload("standalone-hmac-secret", raw))
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for %s, got %d body=%s", badBody, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 3. Valid signed IPv4 /32 normalizes to /24 (zero raw IP stored), returns 202 Accepted,
+	//    and escalates subsequent /issue requests from any sibling IP in that /24!
+	{
+		req := httptest.NewRequest(http.MethodPost, "/internal/v1/risk/feedback", bytes.NewReader(validBody))
+		req.Header.Set(controlplane.SignatureHeader, controlplane.SignPayload("standalone-hmac-secret", validBody))
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("expected 202 Accepted, got %d body=%s", rec.Code, rec.Body.String())
+		}
+		var fbResp riskFeedbackResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &fbResp); err != nil {
+			t.Fatalf("decode feedback response: %v", err)
+		}
+		if !fbResp.Accepted || fbResp.NormalizedPrefix != "203.0.113.0/24" || fbResp.RiskBoost != 45 || fbResp.ActivePrefixes != 1 {
+			t.Fatalf("unexpected feedback response: %+v", fbResp)
+		}
+
+		// Issue from sibling IP 203.0.113.99 (via trusted proxy X-Forwarded-For) must escalate to elevated!
+		issueReq := httptest.NewRequest(http.MethodPost, "/v1/public/challenge/issue", strings.NewReader(`{"sitekey":"wy_altcha"}`))
+		issueReq.RemoteAddr = "127.0.0.1:40001"
+		issueReq.Header.Set("X-Forwarded-For", "203.0.113.99")
+		issueReq.Header.Set("Origin", "https://example.com")
+		issueReq.Header.Set("User-Agent", "Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36")
+		issueReq.Header.Set("Accept", "application/json, */*")
+		issueReq.Header.Set("Accept-Language", "en-US,en;q=0.9")
+		issueRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(issueRec, issueReq)
+		if issueRec.Code != http.StatusOK {
+			t.Fatalf("issue failed: %d %s", issueRec.Code, issueRec.Body.String())
+		}
+		if gotTier := issueRec.Header().Get(adaptive.HeaderRiskTier); gotTier != string(adaptive.RiskTierElevated) {
+			t.Fatalf("expected X-WordYeah-Risk-Tier=elevated from subnet feedback, got %q", gotTier)
+		}
+		var issued issueResponse
+		if err := json.Unmarshal(issueRec.Body.Bytes(), &issued); err != nil {
+			t.Fatalf("decode issue: %v", err)
+		}
+		if issued.EscalationTier < 1 {
+			t.Fatalf("expected EscalationTier >= 1 for flagged /24, got %d", issued.EscalationTier)
+		}
+	}
+
+	// 4. ControlPlane.HMACSecret takes precedence over standalone cfg.HMACSecret when configured,
+	//    and IPv6 /128 normalizes to /64.
+	srv.cfg.ControlPlane.HMACSecret = "cp-dedicated-hmac"
+	{
+		v6Body := []byte(`{"prefix":"2001:db8:abcd:0042::99/128","reason":"abusive_post","severity":"medium","ttl_seconds":900}`)
+		staleReq := httptest.NewRequest(http.MethodPost, "/internal/v1/risk/feedback", bytes.NewReader(v6Body))
+		staleReq.Header.Set(controlplane.SignatureHeader, controlplane.SignPayload("standalone-hmac-secret", v6Body))
+		staleRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(staleRec, staleReq)
+		if staleRec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected standalone secret to fail when ControlPlane.HMACSecret is set, got %d", staleRec.Code)
+		}
+
+		cpReq := httptest.NewRequest(http.MethodPost, "/internal/v1/risk/feedback", bytes.NewReader(v6Body))
+		cpReq.Header.Set(controlplane.SignatureHeader, controlplane.SignPayload("cp-dedicated-hmac", v6Body))
+		cpRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(cpRec, cpReq)
+		if cpRec.Code != http.StatusAccepted {
+			t.Fatalf("expected 202 with cp secret, got %d body=%s", cpRec.Code, cpRec.Body.String())
+		}
+		var fbResp riskFeedbackResponse
+		_ = json.Unmarshal(cpRec.Body.Bytes(), &fbResp)
+		if fbResp.NormalizedPrefix != "2001:db8:abcd:42::/64" || fbResp.RiskBoost != 30 || fbResp.ActivePrefixes != 2 {
+			t.Fatalf("unexpected IPv6 feedback response: %+v", fbResp)
+		}
+	}
+}
+
+func TestVerifySolveSpeedAnomalyFeedbackLoop(t *testing.T) {
+	srv, ms := newTestServer(t, "test-hmac-anomaly", nil)
+	defer ms.Close()
+
+	fixedNow := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	srv.nowFunc = func() time.Time { return fixedNow }
+
+	// Configure sitekey with Difficulty = 4 so solve_ms < 8 triggers solve_anomaly.
+	rt, err := controlplane.BuildRuntimeState(controlplane.SnapshotPayload{
+		SchemaVersion: 1,
+		Revision:      1,
+		Sitekeys: []config.SitekeyConfig{
+			{
+				Sitekey:            "wy_diff4",
+				Secret:             "sec_diff4",
+				Provider:           wycrypto.ProviderAltcha,
+				AllowedOrigins:     []string{"https://example.com"},
+				MaxNumber:          500,
+				Difficulty:         4,
+				TTLSeconds:         120,
+				RateLimitPerMinute: 120,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildRuntimeState: %v", err)
+	}
+	srv.SetRuntimeState(rt)
+
+	issueAndSolve := func() string {
+		req := httptest.NewRequest(http.MethodPost, "/v1/public/challenge/issue", strings.NewReader(`{"sitekey":"wy_diff4"}`))
+		req.RemoteAddr = "127.0.0.1:41000"
+		req.Header.Set("Origin", "https://example.com")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("issue status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return solveAltchaChallenge(t, out["challenge"].(map[string]any))
+	}
+
+	// 1. Anomalously fast solve (solve_ms = 3 on difficulty 4) succeeds with solve_anomaly: true
+	//    and gently boosts the /24 subnet by +15 for 10m.
+	{
+		tok := issueAndSolve()
+		vBody, _ := json.Marshal(map[string]any{
+			"secret":   "sec_diff4",
+			"response": tok,
+			"remoteip": "198.51.100.25",
+			"solve_ms": 3,
+		})
+		vReq := httptest.NewRequest(http.MethodPost, "/v1/siteverify", bytes.NewReader(vBody))
+		vReq.Header.Set("Content-Type", "application/json")
+		vRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(vRec, vReq)
+
+		var resp verifyResponse
+		if err := json.Unmarshal(vRec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode verify response: %v", err)
+		}
+		if !resp.Success || !resp.SolveAnomaly {
+			t.Fatalf("expected success=true and solve_anomaly=true, got %+v", resp)
+		}
+
+		// Sibling IP 198.51.100.88 in the same /24 should now have feedback boost = 15.
+		sibIP := parseRemotePeerAddr("198.51.100.88:1234")
+		if got := srv.FeedbackStore().RiskBoost(sibIP, fixedNow); got != 15 {
+			t.Fatalf("expected feedback boost=15 on /24 after solve anomaly, got %d", got)
+		}
+	}
+
+	// 2. Normal human solve speed (solve_ms = 45) omits solve_anomaly and does not penalize subnet.
+	{
+		tok := issueAndSolve()
+		vBody, _ := json.Marshal(map[string]any{
+			"secret":   "sec_diff4",
+			"response": tok,
+			"remoteip": "198.51.101.10",
+			"solve_ms": 45,
+		})
+		vReq := httptest.NewRequest(http.MethodPost, "/v1/siteverify", bytes.NewReader(vBody))
+		vReq.Header.Set("Content-Type", "application/json")
+		vRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(vRec, vReq)
+
+		if strings.Contains(vRec.Body.String(), "solve_anomaly") {
+			t.Fatalf("expected solve_anomaly to be omitted on normal 45ms solve, got %s", vRec.Body.String())
+		}
+		cleanIP := parseRemotePeerAddr("198.51.101.99:1234")
+		if got := srv.FeedbackStore().RiskBoost(cleanIP, fixedNow); got != 0 {
+			t.Fatalf("expected boost=0 on normal solve subnet, got %d", got)
+		}
+	}
+}

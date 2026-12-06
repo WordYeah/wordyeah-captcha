@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -191,6 +192,7 @@ type verifyResponse struct {
 	PrincipalType string   `json:"principal_type,omitempty"`
 	AgentID       string   `json:"agent_id,omitempty"`
 	AuthMethod    string   `json:"auth_method,omitempty"`
+	SolveAnomaly  bool     `json:"solve_anomaly,omitempty"`
 }
 
 func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
@@ -312,7 +314,26 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 	resp := buildVerifyResponse(true, "verified", res.ChallengeID, res.Provider, sk.PrimaryHostname, now, nil)
 	resp.PrincipalType = "human"
 	resp.AuthMethod = res.Provider
+	if adaptive.IsSolveSpeedAnomalous(sk.Difficulty, solveMs) {
+		resp.SolveAnomaly = true
+		if s.feedback != nil {
+			clientIP := resolveVerifyClientIP(s.cfg, r, req.RemoteIP)
+			s.feedback.RecordIP(clientIP, 15, 10*time.Minute, now)
+		}
+	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func resolveVerifyClientIP(cfg *config.Config, r *http.Request, remoteIP string) netip.Addr {
+	if trimmed := strings.TrimSpace(remoteIP); trimmed != "" {
+		if parsed, err := netip.ParseAddr(trimmed); err == nil {
+			return parsed.Unmap()
+		}
+	}
+	if cfg != nil && r != nil {
+		return cfg.ExtractClientIP(r)
+	}
+	return netip.Addr{}
 }
 
 func (s *Server) handleVerifyAgent(w http.ResponseWriter, r *http.Request, sk config.SitekeyConfig, agentPassHeader, rawTokenStr string, now time.Time) {

@@ -202,3 +202,45 @@ func TestApplyRiskEscalationBoundsAndBaselines(t *testing.T) {
 		t.Fatalf("whitelisted should remain at baseline: decision=%+v tier=%s", dWL, tierWL)
 	}
 }
+
+func TestAssessRiskWithFeedbackAndSolveSpeedAnomaly(t *testing.T) {
+	req := newNormalBrowserRequest()
+
+	if got := AssessRiskWithFeedback(req, 0, false, 0); got.Score != 0 || got.Tier != RiskTierNormal {
+		t.Fatalf("expected 0 normal with zero feedback, got %+v", got)
+	}
+	if got := AssessRiskWithFeedback(req, 0, false, 45); got.Score != 45 || got.Tier != RiskTierElevated {
+		t.Fatalf("expected 45 elevated with high feedback boost, got %+v", got)
+	}
+	// Clamps feedback boost > 50 to 50.
+	if got := AssessRiskWithFeedback(req, 0, false, 90); got.Score != 50 || got.Tier != RiskTierElevated {
+		t.Fatalf("expected clamped feedback boost=50, got %+v", got)
+	}
+	// Combines feedback boost with datacenter ASN from trusted proxy -> High.
+	reqDC := newNormalBrowserRequest()
+	reqDC.Header.Set(HeaderASNRisk, "datacenter")
+	if got := AssessRiskWithFeedback(reqDC, 0, true, 45); got.Score != 80 || got.Tier != RiskTierHigh {
+		t.Fatalf("expected combined score=80 high, got %+v", got)
+	}
+
+	// Solve-speed anomaly boundaries.
+	cases := []struct {
+		diff    int
+		solveMs int64
+		want    bool
+	}{
+		{3, 2, false},
+		{4, -5, false},
+		{4, 0, false},
+		{4, 1, true},
+		{4, 7, true},
+		{4, 8, false},
+		{6, 4, true},
+		{6, 120, false},
+	}
+	for _, tc := range cases {
+		if got := IsSolveSpeedAnomalous(tc.diff, tc.solveMs); got != tc.want {
+			t.Fatalf("IsSolveSpeedAnomalous(%d, %d) = %v, want %v", tc.diff, tc.solveMs, got, tc.want)
+		}
+	}
+}
