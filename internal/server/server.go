@@ -164,8 +164,10 @@ type healthResponse struct {
 }
 
 type issueRequest struct {
-	Sitekey  string `json:"sitekey"`
-	Provider string `json:"provider"`
+	Sitekey     string `json:"sitekey"`
+	Provider    string `json:"provider"`
+	Action      string `json:"action"`
+	PayloadHash string `json:"payload_hash"`
 }
 
 type degradePolicyResponse struct {
@@ -189,6 +191,7 @@ var defaultDegradePolicy = degradePolicyResponse{
 type issueResponse struct {
 	ChallengeID    string                `json:"challenge_id"`
 	Provider       string                `json:"provider"`
+	Action         string                `json:"action,omitempty"`
 	EscalationTier int                   `json:"escalation_tier"`
 	Challenge      map[string]any        `json:"challenge"`
 	ExpiresAt      int64                 `json:"expires_at"`
@@ -216,6 +219,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/readyz", s.handleReady)
 	s.mux.HandleFunc("/metrics", s.handleMetrics)
 	s.mux.HandleFunc("/.well-known/wordyeah-agent.json", s.handleWellKnownAgent)
+	s.mux.HandleFunc("/.well-known/http-message-signatures-directory", s.handleSignatureDirectory)
 
 	// Canonical public routes + short v1 aliases
 	s.mux.HandleFunc("/v1/public/widget.js", s.handleWidgetJS)
@@ -361,6 +365,25 @@ func (s *Server) handleWellKnownAgent(w http.ResponseWriter, r *http.Request) {
 
 	h := w.Header()
 	h.Set("Content-Type", "application/json; charset=utf-8")
+	h.Set("Cache-Control", "public, max-age=300")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodGet {
+		_, _ = w.Write(body)
+	}
+}
+
+func (s *Server) handleSignatureDirectory(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed")
+		return
+	}
+	rt := s.loadRuntime()
+	body := agentpass.BuildSignatureDirectoryDoc(rt.AgentPublicKeys)
+
+	h := w.Header()
+	h.Set("Content-Type", "application/http-message-signatures-directory+json")
 	h.Set("Cache-Control", "public, max-age=300")
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Content-Length", strconv.Itoa(len(body)))
@@ -574,13 +597,15 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	issued, err := s.challenge.Issue(wycrypto.IssueParams{
-		Provider:   provider,
-		Sitekey:    sk.Sitekey,
-		MaxNumber:  decision.MaxNumber,
-		Difficulty: decision.Difficulty,
-		TTLSeconds: sk.TTLSeconds,
-		Now:        now,
+	issued, err := s.challenge.Issue(wycrypto.IssueOptions{
+		Provider:    provider,
+		Sitekey:     sk.Sitekey,
+		MaxNumber:   decision.MaxNumber,
+		Difficulty:  decision.Difficulty,
+		TTLSeconds:  sk.TTLSeconds,
+		Now:         now,
+		Action:      req.Action,
+		PayloadHash: req.PayloadHash,
 	})
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, "unsupported_provider")
@@ -612,6 +637,7 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, issueResponse{
 		ChallengeID:    issued.ChallengeID,
 		Provider:       issued.Provider,
+		Action:         issued.Action,
 		EscalationTier: decision.Tier,
 		Challenge:      issued.Challenge,
 		ExpiresAt:      issued.ExpiresAt,

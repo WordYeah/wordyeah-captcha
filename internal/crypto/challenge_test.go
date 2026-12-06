@@ -486,3 +486,88 @@ func TestAllProvidersRoundTrip(t *testing.T) {
 		t.Fatalf("pow-v2 round-trip failed: %+v", res)
 	}
 }
+
+func TestActionAndPayloadHashBindingBothProviders(t *testing.T) {
+	if got := SanitizeAction("  sms:send_v1.2-ok  "); got != "sms:send_v1.2-ok" {
+		t.Fatalf("SanitizeAction valid = %q", got)
+	}
+	for _, badAct := range []string{"", "   ", "bad&sitekey=evil", "checkout/submit", "<script>", strings.Repeat("a", 65)} {
+		if got := SanitizeAction(badAct); got != "" {
+			t.Fatalf("SanitizeAction(%q) = %q, want empty", badAct, got)
+		}
+	}
+
+	upperHash := strings.ToUpper(sha256Hex("checkout-cart-payload"))
+	wantHash := strings.ToLower(upperHash)
+	if got := SanitizePayloadHash(" " + upperHash + " "); got != wantHash {
+		t.Fatalf("SanitizePayloadHash uppercase = %q, want %q", got, wantHash)
+	}
+	for _, badPH := range []string{"", "not-hex!", "deadbeef&x=1", strings.Repeat("f", 65)} {
+		if got := SanitizePayloadHash(badPH); got != "" {
+			t.Fatalf("SanitizePayloadHash(%q) = %q, want empty", badPH, got)
+		}
+	}
+
+	kr, err := NewKeyRing("action-binding-hmac-secret", nil)
+	if err != nil {
+		t.Fatalf("NewKeyRing: %v", err)
+	}
+	svc := NewService(kr)
+	now := time.Unix(1800002000, 0).UTC()
+	ph := sha256Hex(`{"phone":"+819012345678","scene":"otp"}`)
+
+	for _, provider := range []string{ProviderAltcha, ProviderPowV2} {
+		issued, err := svc.Issue(IssueOptions{
+			Provider:    provider,
+			Sitekey:     "sk_bind",
+			MaxNumber:   1200,
+			TTLSeconds:  120,
+			Now:         now,
+			Action:      "sms:send",
+			PayloadHash: strings.ToUpper(ph),
+		})
+		if err != nil {
+			t.Fatalf("Issue(%s): %v", provider, err)
+		}
+		if issued.Action != "sms:send" {
+			t.Fatalf("Issue(%s) Action = %q, want sms:send", provider, issued.Action)
+		}
+		salt := issued.Challenge["salt"].(string)
+		if !strings.Contains(salt, "&action=sms%3Asend") || !strings.Contains(salt, "&ph="+ph) {
+			t.Fatalf("Issue(%s) salt missing escaped action/ph: %q", provider, salt)
+		}
+
+		var tok string
+		if provider == ProviderAltcha {
+			tok = solveAltchaForTest(t, issued.Challenge)
+		} else {
+			tok, _ = solvePowV2ForTest(t, issued.Challenge)
+		}
+
+		res := svc.VerifyPayload(tok, provider, "sk_bind", now.Add(10*time.Second))
+		if !res.Valid || res.Action != "sms:send" || res.PayloadHash != ph {
+			t.Fatalf("VerifyPayload(%s) got %+v, want Action=sms:send PayloadHash=%s", provider, res, ph)
+		}
+
+		// Tampering with action in salt invalidates cryptographic binding.
+		rawJSON, _ := base64.StdEncoding.DecodeString(tok)
+		tamperedJSON := strings.Replace(string(rawJSON), "sms%3Asend", "order%3Aread", 1)
+		tamperedRes := svc.VerifyPayload(tamperedJSON, provider, "sk_bind", now.Add(10*time.Second))
+		if tamperedRes.Valid {
+			t.Fatalf("expected tampered salt action to fail for %s, got %+v", provider, tamperedRes)
+		}
+	}
+
+	// IssueAltcha direct helper remains backward-compatible without action/ph.
+	plainAlt, err := svc.IssueAltcha("sk_plain", 800, 60, now)
+	if err != nil {
+		t.Fatalf("IssueAltcha: %v", err)
+	}
+	if strings.Contains(plainAlt.Challenge["salt"].(string), "&action=") || strings.Contains(plainAlt.Challenge["salt"].(string), "&ph=") {
+		t.Fatalf("expected plain IssueAltcha salt to omit action/ph: %q", plainAlt.Challenge["salt"])
+	}
+	plainRes := svc.VerifyPayload(solveAltchaForTest(t, plainAlt.Challenge), ProviderAltcha, "sk_plain", now.Add(5*time.Second))
+	if !plainRes.Valid || plainRes.Action != "" || plainRes.PayloadHash != "" {
+		t.Fatalf("expected plain VerifyPayload to succeed with empty action/ph, got %+v", plainRes)
+	}
+}

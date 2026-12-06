@@ -315,6 +315,127 @@ func TestBuildWellKnownAgentDoc(t *testing.T) {
 	}
 }
 
+func TestVerifyPassportAllowedActionsIsolation(t *testing.T) {
+	_, priv, pubB64 := mustGenKey(t)
+	now := time.Date(2026, 12, 6, 1, 0, 0, 0, time.UTC)
+
+	v := NewVerifier([]PublicKeyEntry{
+		{
+			KeyID:           "wy_ak_scoped",
+			PublicKey:       pubB64,
+			AgentID:         "agent_reader",
+			AllowedSitekeys: []string{"wy_pk_api"},
+			QPSLimit:        50,
+		},
+	}, nil)
+
+	scopedTok, err := SignPassport(priv, PassportClaims{
+		Version:         1,
+		KeyID:           "wy_ak_scoped",
+		JTI:             "jti_scoped_1",
+		AgentID:         "agent_reader",
+		OwnerID:         "usr_1",
+		AllowedSitekeys: []string{"wy_pk_api"},
+		AllowedActions:  []string{"order:read", "inventory:list"},
+		IssuedAt:        now.Add(-5 * time.Second).Unix(),
+		ExpiresAt:       now.Add(10 * time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("SignPassport scoped: %v", err)
+	}
+
+	// Matching action succeeds.
+	if r := v.VerifyPassportWithAction(scopedTok, "wy_pk_api", "order:read", now); !r.Valid || r.Reason != "verified" {
+		t.Fatalf("expected order:read allowed, got %+v", r)
+	}
+	// Disallowed action rejected with agent_action_not_allowed.
+	if r := v.VerifyPassportWithAction(scopedTok, "wy_pk_api", "sms:send", now); r.Valid || r.Reason != "agent_action_not_allowed" {
+		t.Fatalf("expected sms:send rejected with agent_action_not_allowed, got %+v", r)
+	}
+	// Backward-compatible VerifyPassport (empty expectedAction) still succeeds.
+	if r := v.VerifyPassport(scopedTok, "wy_pk_api", now); !r.Valid {
+		t.Fatalf("expected VerifyPassport backward compatibility, got %+v", r)
+	}
+
+	// Wildcard "*" in allowed_actions allows any action.
+	wildTok, err := SignPassport(priv, PassportClaims{
+		Version:         1,
+		KeyID:           "wy_ak_scoped",
+		JTI:             "jti_wild_act",
+		AgentID:         "agent_reader",
+		AllowedSitekeys: []string{"wy_pk_api"},
+		AllowedActions:  []string{"*"},
+		IssuedAt:        now.Add(-5 * time.Second).Unix(),
+		ExpiresAt:       now.Add(10 * time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("SignPassport wild: %v", err)
+	}
+	if r := v.VerifyPassportWithAction(wildTok, "wy_pk_api", "sms:send", now); !r.Valid {
+		t.Fatalf("expected wildcard allowed_actions to permit sms:send, got %+v", r)
+	}
+
+	// Unscoped legacy passport (empty allowed_actions) remains allowed for expectedAction.
+	legacyTok, err := SignPassport(priv, PassportClaims{
+		Version:         1,
+		KeyID:           "wy_ak_scoped",
+		JTI:             "jti_legacy_act",
+		AgentID:         "agent_reader",
+		AllowedSitekeys: []string{"wy_pk_api"},
+		IssuedAt:        now.Add(-5 * time.Second).Unix(),
+		ExpiresAt:       now.Add(10 * time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("SignPassport legacy: %v", err)
+	}
+	if r := v.VerifyPassportWithAction(legacyTok, "wy_pk_api", "sms:send", now); !r.Valid {
+		t.Fatalf("expected unscoped legacy passport to allow expectedAction, got %+v", r)
+	}
+}
+
+func TestBuildSignatureDirectoryDoc(t *testing.T) {
+	_, priv, pubB64 := mustGenKey(t)
+	privB64 := base64.RawURLEncoding.EncodeToString(priv)
+
+	raw := BuildSignatureDirectoryDoc([]PublicKeyEntry{
+		{KeyID: "wy_dir_k1", PublicKey: pubB64},
+		{KeyID: "wy_dir_k1", PublicKey: pubB64},          // duplicate kid ignored
+		{KeyID: "", PublicKey: pubB64},                   // empty kid ignored
+		{KeyID: "wy_dir_priv_leak", PublicKey: privB64},  // 64-byte private key strictly rejected
+		{KeyID: "wy_dir_malformed", PublicKey: "%%%bad"}, // malformed base64 rejected
+	})
+	if strings.Contains(string(raw), privB64) {
+		t.Fatalf("signature directory leaked private key material!")
+	}
+
+	var doc struct {
+		Keys []struct {
+			Kty   string `json:"kty"`
+			Crv   string `json:"crv"`
+			KeyID string `json:"kid"`
+			X     string `json:"x"`
+			Use   string `json:"use"`
+			Alg   string `json:"alg"`
+		} `json:"keys"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal signature directory doc: %v", err)
+	}
+	if len(doc.Keys) != 1 {
+		t.Fatalf("expected 1 valid key in directory doc, got %+v", doc.Keys)
+	}
+	got := doc.Keys[0]
+	if got.Kty != "OKP" || got.Crv != "Ed25519" || got.KeyID != "wy_dir_k1" ||
+		got.X != pubB64 || got.Use != "sig" || got.Alg != "EdDSA" {
+		t.Fatalf("unexpected RFC 9421 directory JWK: %+v", got)
+	}
+
+	emptyRaw := BuildSignatureDirectoryDoc(nil)
+	if string(emptyRaw) != `{"keys":[]}` {
+		t.Fatalf("expected empty keys array JSON, got %s", string(emptyRaw))
+	}
+}
+
 func BenchmarkVerifyPassport(b *testing.B) {
 	_, priv, pubB64 := mustGenKey(b)
 	now := time.Date(2026, 12, 5, 1, 20, 0, 0, time.UTC)

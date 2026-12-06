@@ -64,7 +64,11 @@ func (s *Service) IssuePowV2(sitekey string, maxNumber int, ttlSec int, now time
 	if ttlSec <= 0 {
 		ttlSec = 300
 	}
-	return s.issuePowV2(sitekey, maxNumber, now.Add(time.Duration(ttlSec)*time.Second).Unix())
+	return s.issuePowV2(IssueParams{
+		Provider:  ProviderPowV2,
+		Sitekey:   sitekey,
+		MaxNumber: maxNumber,
+	}, now.Add(time.Duration(ttlSec)*time.Second).Unix())
 }
 
 type powV2IssuedSlab struct {
@@ -72,8 +76,10 @@ type powV2IssuedSlab struct {
 	challenges [powV2HighCount]string
 }
 
-func (s *Service) issuePowV2(sitekey string, maxNumber int, expiresAt int64) (*IssuedChallenge, error) {
-	count, subMax := splitPowV2Params(maxNumber)
+func (s *Service) issuePowV2(p IssueParams, expiresAt int64) (*IssuedChallenge, error) {
+	count, subMax := splitPowV2Params(p.MaxNumber)
+	action := SanitizeAction(p.Action)
+	payloadHash := SanitizePayloadHash(p.PayloadHash)
 
 	sb := getScratch()
 	defer putScratch(sb)
@@ -91,11 +97,19 @@ func (s *Service) issuePowV2(sitekey string, maxNumber int, expiresAt int64) (*I
 	arenaBuf = append(arenaBuf, "?expires="...)
 	arenaBuf = strconv.AppendInt(arenaBuf, expiresAt, 10)
 	arenaBuf = append(arenaBuf, "&sitekey="...)
-	arenaBuf = appendQueryEscaped(arenaBuf, sitekey)
+	arenaBuf = appendQueryEscaped(arenaBuf, p.Sitekey)
 	arenaBuf = append(arenaBuf, "&count="...)
 	arenaBuf = strconv.AppendInt(arenaBuf, int64(count), 10)
 	arenaBuf = append(arenaBuf, "&submax="...)
 	arenaBuf = strconv.AppendInt(arenaBuf, int64(subMax), 10)
+	if action != "" {
+		arenaBuf = append(arenaBuf, "&action="...)
+		arenaBuf = appendQueryEscaped(arenaBuf, action)
+	}
+	if payloadHash != "" {
+		arenaBuf = append(arenaBuf, "&ph="...)
+		arenaBuf = appendQueryEscaped(arenaBuf, payloadHash)
+	}
 	saltLen := len(arenaBuf)
 
 	// Prepare signing message in sb.b64Src: salt|ch0,ch1,...,ch_{k-1}
@@ -151,6 +165,7 @@ func (s *Service) issuePowV2(sitekey string, maxNumber int, expiresAt int64) (*I
 		ChallengeID: signature,
 		Provider:    ProviderPowV2,
 		ExpiresAt:   expiresAt,
+		Action:      action,
 		Challenge: map[string]any{
 			"algorithm":  "SHA-256",
 			"version":    2,
@@ -249,6 +264,12 @@ func (s *Service) verifyPowV2Parsed(sb *cryptoScratch, pt *parsedToken, expected
 	res.Valid, res.Reason, res.ChallengeID = true, "verified", sigStr
 	if len(meta.sitekey) > 0 {
 		res.Sitekey = string(meta.sitekey)
+	}
+	if len(meta.action) > 0 {
+		res.Action = string(meta.action)
+	}
+	if len(meta.payloadHash) > 0 {
+		res.PayloadHash = string(meta.payloadHash)
 	}
 	res.ExpiresAt = meta.expires
 	res.SolveMs = pickSolveMs(pt.took, pt.solveMs, pt.elapsedMs)

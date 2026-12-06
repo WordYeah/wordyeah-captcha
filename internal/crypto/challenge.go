@@ -94,21 +94,32 @@ func putScratch(sb *cryptoScratch) {
 	scratchPool.Put(sb)
 }
 
+const (
+	maxActionLen      = 64
+	maxPayloadHashLen = 64
+)
+
 // IssueParams configures a single challenge issuance.
 type IssueParams struct {
-	Provider   string
-	Sitekey    string
-	MaxNumber  int
-	Difficulty int
-	TTLSeconds int
-	Now        time.Time
+	Provider    string
+	Sitekey     string
+	MaxNumber   int
+	Difficulty  int
+	TTLSeconds  int
+	Now         time.Time
+	Action      string
+	PayloadHash string
 }
+
+// IssueOptions aliases IssueParams for challenge issuance callers.
+type IssueOptions = IssueParams
 
 // IssuedChallenge represents an issued PoW challenge.
 type IssuedChallenge struct {
 	ChallengeID string         `json:"challenge_id"`
 	Provider    string         `json:"provider"`
 	ExpiresAt   int64          `json:"expires_at"`
+	Action      string         `json:"action,omitempty"`
 	Challenge   map[string]any `json:"challenge"`
 }
 
@@ -119,9 +130,65 @@ type VerifyResult struct {
 	ChallengeID string
 	Provider    string
 	Sitekey     string
+	Action      string
+	PayloadHash string
 	ReplayKey   string
 	ExpiresAt   int64
 	SolveMs     int64
+}
+
+func isActionByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') ||
+		(c >= 'A' && c <= 'Z') ||
+		(c >= '0' && c <= '9') ||
+		c == '.' || c == '_' || c == ':' || c == '-'
+}
+
+// SanitizeAction validates and normalizes an action binding identifier
+// (max 64 ASCII chars matching [a-zA-Z0-9._:-]). Invalid values return "".
+func SanitizeAction(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) == 0 || len(s) > maxActionLen {
+		return ""
+	}
+	for i := 0; i < len(s); i++ {
+		if !isActionByte(s[i]) {
+			return ""
+		}
+	}
+	return s
+}
+
+// SanitizePayloadHash validates and normalizes a hex payload hash binding
+// (max 64 hex chars, normalized to lowercase). Invalid values return "".
+func SanitizePayloadHash(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) == 0 || len(s) > maxPayloadHashLen {
+		return ""
+	}
+	hasUpper := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= '0' && c <= '9', c >= 'a' && c <= 'f':
+		case c >= 'A' && c <= 'F':
+			hasUpper = true
+		default:
+			return ""
+		}
+	}
+	if !hasUpper {
+		return s
+	}
+	var buf [maxPayloadHashLen]byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'F' {
+			c += 'a' - 'A'
+		}
+		buf[i] = c
+	}
+	return string(buf[:len(s)])
 }
 
 // flexInt64 unmarshals a JSON integer or string-encoded integer without allocating.
@@ -251,15 +318,19 @@ type parsedToken struct {
 }
 
 type saltMeta struct {
-	expires   int64
-	hasExp    bool
-	sitekey   []byte
-	maxNum    int64
-	hasMaxNum bool
-	count     int
-	hasCount  bool
-	subMax    int
-	hasSubMax bool
+	expires     int64
+	hasExp      bool
+	sitekey     []byte
+	action      []byte
+	hasAction   bool
+	payloadHash []byte
+	hasPH       bool
+	maxNum      int64
+	hasMaxNum   bool
+	count       int
+	hasCount    bool
+	subMax      int
+	hasSubMax   bool
 }
 
 // Service issues and verifies ALTCHA, Cap.js, and PoW v2 challenges.
@@ -332,10 +403,25 @@ func (s *Service) Issue(p IssueParams) (*IssuedChallenge, error) {
 	case ProviderCap:
 		return s.issueCap(p, expiresAt)
 	case ProviderPowV2:
-		return s.issuePowV2(p.Sitekey, p.MaxNumber, expiresAt)
+		return s.issuePowV2(p, expiresAt)
 	default:
 		return nil, fmt.Errorf("unsupported provider: %s", provider)
 	}
+}
+
+// IssueAltcha issues an altcha-sha256-v1 challenge bound to sitekey.
+func (s *Service) IssueAltcha(sitekey string, maxNumber int, ttlSec int, now time.Time) (*IssuedChallenge, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if ttlSec <= 0 {
+		ttlSec = 300
+	}
+	return s.issueAltcha(IssueParams{
+		Provider:  ProviderAltcha,
+		Sitekey:   sitekey,
+		MaxNumber: maxNumber,
+	}, now.Add(time.Duration(ttlSec)*time.Second).Unix())
 }
 
 func normalizeProviderV2(p string) string {
@@ -357,6 +443,8 @@ func (s *Service) issueAltcha(p IssueParams, expiresAt int64) (*IssuedChallenge,
 	if maxNum <= 0 {
 		maxNum = 50000
 	}
+	action := SanitizeAction(p.Action)
+	payloadHash := SanitizePayloadHash(p.PayloadHash)
 
 	sb := getScratch()
 	defer putScratch(sb)
@@ -372,6 +460,14 @@ func (s *Service) issueAltcha(p IssueParams, expiresAt int64) (*IssuedChallenge,
 	sb.buf = appendQueryEscaped(sb.buf, p.Sitekey)
 	sb.buf = append(sb.buf, "&maxnumber="...)
 	sb.buf = strconv.AppendInt(sb.buf, int64(maxNum), 10)
+	if action != "" {
+		sb.buf = append(sb.buf, "&action="...)
+		sb.buf = appendQueryEscaped(sb.buf, action)
+	}
+	if payloadHash != "" {
+		sb.buf = append(sb.buf, "&ph="...)
+		sb.buf = appendQueryEscaped(sb.buf, payloadHash)
+	}
 	saltLen := len(sb.buf)
 
 	solution, err := randomInt64(sb, int64(maxNum))
@@ -407,6 +503,7 @@ func (s *Service) issueAltcha(p IssueParams, expiresAt int64) (*IssuedChallenge,
 		ChallengeID: challengeHash,
 		Provider:    ProviderAltcha,
 		ExpiresAt:   expiresAt,
+		Action:      action,
 		Challenge: map[string]any{
 			"algorithm": "SHA-256",
 			"challenge": challengeHash,
@@ -1236,6 +1333,12 @@ func (s *Service) verifyAltchaParsed(sb *cryptoScratch, pt *parsedToken, expecte
 	if len(meta.sitekey) > 0 {
 		res.Sitekey = string(meta.sitekey)
 	}
+	if len(meta.action) > 0 {
+		res.Action = string(meta.action)
+	}
+	if len(meta.payloadHash) > 0 {
+		res.PayloadHash = string(meta.payloadHash)
+	}
 	res.ExpiresAt = meta.expires
 	res.SolveMs = pickSolveMs(pt.took, pt.solveMs, pt.elapsedMs)
 	res.ReplayKey = buildReplayKey("altcha:", challenge, signature)
@@ -1474,9 +1577,100 @@ func parseSaltQueryBytes(salt []byte) (saltMeta, error) {
 				}
 				m.subMax, m.hasSubMax = int(sm), true
 			}
+		case "action":
+			if m.hasAction {
+				return m, errors.New("duplicate action")
+			}
+			m.hasAction = true
+			actBytes, actErr := parseSaltActionBytes(v)
+			if actErr != nil {
+				return m, actErr
+			}
+			m.action = actBytes
+		case "ph":
+			if m.hasPH {
+				return m, errors.New("duplicate ph")
+			}
+			m.hasPH = true
+			phBytes, phErr := parseSaltPayloadHashBytes(v)
+			if phErr != nil {
+				return m, phErr
+			}
+			m.payloadHash = phBytes
 		}
 	}
 	return m, nil
+}
+
+func parseSaltActionBytes(v []byte) ([]byte, error) {
+	v = bytes.TrimSpace(v)
+	if len(v) == 0 {
+		return nil, nil
+	}
+	if bytes.IndexByte(v, '%') >= 0 || bytes.IndexByte(v, '+') >= 0 {
+		u, err := url.QueryUnescape(string(v))
+		if err != nil {
+			return nil, err
+		}
+		act := SanitizeAction(u)
+		if act == "" {
+			return nil, errors.New("invalid action")
+		}
+		return []byte(act), nil
+	}
+	if len(v) > maxActionLen {
+		return nil, errors.New("invalid action")
+	}
+	for i := 0; i < len(v); i++ {
+		if !isActionByte(v[i]) {
+			return nil, errors.New("invalid action")
+		}
+	}
+	return v, nil
+}
+
+func parseSaltPayloadHashBytes(v []byte) ([]byte, error) {
+	v = bytes.TrimSpace(v)
+	if len(v) == 0 {
+		return nil, nil
+	}
+	if bytes.IndexByte(v, '%') >= 0 || bytes.IndexByte(v, '+') >= 0 {
+		u, err := url.QueryUnescape(string(v))
+		if err != nil {
+			return nil, err
+		}
+		ph := SanitizePayloadHash(u)
+		if ph == "" {
+			return nil, errors.New("invalid ph")
+		}
+		return []byte(ph), nil
+	}
+	if len(v) > maxPayloadHashLen {
+		return nil, errors.New("invalid ph")
+	}
+	hasUpper := false
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		switch {
+		case c >= '0' && c <= '9', c >= 'a' && c <= 'f':
+		case c >= 'A' && c <= 'F':
+			hasUpper = true
+		default:
+			return nil, errors.New("invalid ph")
+		}
+	}
+	if !hasUpper {
+		return v, nil
+	}
+	out := make([]byte, len(v))
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if c >= 'A' && c <= 'F' {
+			c += 'a' - 'A'
+		}
+		out[i] = c
+	}
+	return out, nil
 }
 
 func appendCapSignMessage(dst []byte, token, salt string, difficulty int, expiresAt int64) []byte {

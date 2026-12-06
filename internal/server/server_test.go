@@ -1712,3 +1712,309 @@ func TestVerifySolveSpeedAnomalyFeedbackLoop(t *testing.T) {
 		}
 	}
 }
+
+func TestActionAndPayloadHashBindingEndToEnd(t *testing.T) {
+	srv, ms := newTestServer(t, "test-hmac-action-binding", nil)
+	defer ms.Close()
+
+	fixedNow := time.Date(2026, 12, 6, 11, 0, 0, 0, time.UTC)
+	srv.nowFunc = func() time.Time { return fixedNow }
+
+	rt, err := controlplane.BuildRuntimeState(controlplane.SnapshotPayload{
+		SchemaVersion: 1,
+		Revision:      1,
+		Sitekeys: []config.SitekeyConfig{
+			{
+				Sitekey:            "wy_bind_altcha",
+				Secret:             "sec_bind_altcha",
+				Provider:           wycrypto.ProviderAltcha,
+				AllowedOrigins:     []string{"https://example.com"},
+				MaxNumber:          800,
+				Difficulty:         2,
+				TTLSeconds:         120,
+				RateLimitPerMinute: 120,
+			},
+			{
+				Sitekey:            "wy_bind_pow2",
+				Secret:             "sec_bind_pow2",
+				Provider:           wycrypto.ProviderPowV2,
+				AllowedOrigins:     []string{"https://example.com"},
+				MaxNumber:          1200,
+				Difficulty:         2,
+				TTLSeconds:         120,
+				RateLimitPerMinute: 120,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildRuntimeState: %v", err)
+	}
+	srv.SetRuntimeState(rt)
+
+	payloadHash := testSHA256Hex(`{"query":"wordyeah","page":1}`)
+	tamperedHash := testSHA256Hex(`{"phone":"+819000000000","amount":9999}`)
+
+	cases := []struct {
+		sitekey  string
+		secret   string
+		provider string
+		solve    func(*testing.T, map[string]any) string
+	}{
+		{"wy_bind_altcha", "sec_bind_altcha", wycrypto.ProviderAltcha, solveAltchaChallenge},
+		{"wy_bind_pow2", "sec_bind_pow2", wycrypto.ProviderPowV2, func(t *testing.T, ch map[string]any) string { return solvePowV2Challenge(t, ch) }},
+	}
+
+	for _, tc := range cases {
+		issueBody, _ := json.Marshal(map[string]string{
+			"sitekey":      tc.sitekey,
+			"action":       "search:query",
+			"payload_hash": payloadHash,
+		})
+		issueReq := httptest.NewRequest(http.MethodPost, "/v1/public/challenge/issue", bytes.NewReader(issueBody))
+		issueReq.RemoteAddr = "127.0.0.1:42000"
+		issueReq.Header.Set("Origin", "https://example.com")
+		issueRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(issueRec, issueReq)
+		if issueRec.Code != http.StatusOK {
+			t.Fatalf("issue(%s) status=%d body=%s", tc.provider, issueRec.Code, issueRec.Body.String())
+		}
+
+		var issued map[string]any
+		if err := json.Unmarshal(issueRec.Body.Bytes(), &issued); err != nil {
+			t.Fatalf("decode issue(%s): %v", tc.provider, err)
+		}
+		if issued["action"] != "search:query" {
+			t.Fatalf("expected issueResponse.action=search:query for %s, got %v", tc.provider, issued["action"])
+		}
+		tok := tc.solve(t, issued["challenge"].(map[string]any))
+
+		// 1. Cross-endpoint action_mismatch (JSON expected_action) rejected BEFORE burning replay token.
+		{
+			vBody, _ := json.Marshal(map[string]string{
+				"secret":          tc.secret,
+				"response":        tok,
+				"expected_action": "sms:send",
+			})
+			vReq := httptest.NewRequest(http.MethodPost, "/v1/siteverify", bytes.NewReader(vBody))
+			vReq.Header.Set("Content-Type", "application/json")
+			vRec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(vRec, vReq)
+			if vRec.Code != http.StatusOK {
+				t.Fatalf("verify action_mismatch(%s) status=%d", tc.provider, vRec.Code)
+			}
+			var resp verifyResponse
+			_ = json.Unmarshal(vRec.Body.Bytes(), &resp)
+			if resp.Success || resp.Reason != "action_mismatch" || len(resp.ErrorCodes) != 1 || resp.ErrorCodes[0] != "action-mismatch" {
+				t.Fatalf("expected action_mismatch for %s, got %+v", tc.provider, resp)
+			}
+		}
+
+		// 2. Form-urlencoded alias action + payload_hash mismatch rejected BEFORE burning replay token.
+		{
+			form := url.Values{}
+			form.Set("secret", tc.secret)
+			form.Set("response", tok)
+			form.Set("action", "search:query")
+			form.Set("payload_hash", tamperedHash)
+			vReq := httptest.NewRequest(http.MethodPost, "/v1/siteverify", strings.NewReader(form.Encode()))
+			vReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			vRec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(vRec, vReq)
+			if vRec.Code != http.StatusOK {
+				t.Fatalf("verify payload_hash_mismatch(%s) status=%d", tc.provider, vRec.Code)
+			}
+			var resp verifyResponse
+			_ = json.Unmarshal(vRec.Body.Bytes(), &resp)
+			if resp.Success || resp.Reason != "payload_hash_mismatch" || len(resp.ErrorCodes) != 1 || resp.ErrorCodes[0] != "payload-hash-mismatch" {
+				t.Fatalf("expected payload_hash_mismatch for %s, got %+v", tc.provider, resp)
+			}
+		}
+
+		// 3. Matching expected_action + expected_payload_hash succeeds and echoes action on verifyResponse!
+		{
+			vBody, _ := json.Marshal(map[string]string{
+				"secret":                tc.secret,
+				"response":              tok,
+				"expected_action":       "search:query",
+				"expected_payload_hash": strings.ToUpper(payloadHash),
+			})
+			vReq := httptest.NewRequest(http.MethodPost, "/v1/siteverify", bytes.NewReader(vBody))
+			vReq.Header.Set("Content-Type", "application/json")
+			vRec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(vRec, vReq)
+			if vRec.Code != http.StatusOK {
+				t.Fatalf("verify valid(%s) status=%d", tc.provider, vRec.Code)
+			}
+			var resp verifyResponse
+			_ = json.Unmarshal(vRec.Body.Bytes(), &resp)
+			if !resp.Success || resp.Action != "search:query" || resp.Reason != "verified" {
+				t.Fatalf("expected valid bound verify for %s, got %+v", tc.provider, resp)
+			}
+		}
+
+		// 4. Subsequent replay of consumed token rejected with timeout-or-duplicate.
+		{
+			vBody, _ := json.Marshal(map[string]string{
+				"secret":          tc.secret,
+				"response":        tok,
+				"expected_action": "search:query",
+			})
+			vReq := httptest.NewRequest(http.MethodPost, "/v1/siteverify", bytes.NewReader(vBody))
+			vReq.Header.Set("Content-Type", "application/json")
+			vRec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(vRec, vReq)
+			var resp verifyResponse
+			_ = json.Unmarshal(vRec.Body.Bytes(), &resp)
+			if resp.Success || resp.Reason != "challenge_replayed_or_unknown" {
+				t.Fatalf("expected replay rejection for %s, got %+v", tc.provider, resp)
+			}
+		}
+	}
+}
+
+func TestAgentPassportAllowedActionsAndSignatureDirectoryEndpoint(t *testing.T) {
+	srv, ms := newTestServer(t, "test-hmac-agent-actions-dir", nil)
+	defer ms.Close()
+
+	fixedNow := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	srv.nowFunc = func() time.Time { return fixedNow }
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	pubB64 := base64.RawURLEncoding.EncodeToString(pub)
+	privB64 := base64.RawURLEncoding.EncodeToString(priv)
+
+	rt, err := controlplane.BuildRuntimeState(controlplane.SnapshotPayload{
+		SchemaVersion: 1,
+		Revision:      1,
+		Sitekeys: []config.SitekeyConfig{
+			{
+				Sitekey:        "wy_shop_api",
+				Secret:         "sec_shop_api",
+				Provider:       wycrypto.ProviderAltcha,
+				AllowedOrigins: []string{"https://shop.example.com"},
+				AgentPolicy:    config.AgentPolicyAllowVerified,
+			},
+		},
+		AgentPublicKeys: []agentpass.PublicKeyEntry{
+			{
+				KeyID:           "agent-dir-k1",
+				PublicKey:       pubB64,
+				AgentID:         "agt_order_bot",
+				AllowedSitekeys: []string{"wy_shop_api"},
+				QPSLimit:        100,
+			},
+			{
+				KeyID:     "agent-dir-bad-priv",
+				PublicKey: privB64, // 64-byte private key must never be exposed!
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildRuntimeState: %v", err)
+	}
+	srv.SetRuntimeState(rt)
+
+	// 1. GET + HEAD /.well-known/http-message-signatures-directory returns RFC 9421 OKP Ed25519 JWKS.
+	{
+		getReq := httptest.NewRequest(http.MethodGet, "/.well-known/http-message-signatures-directory", nil)
+		getRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(getRec, getReq)
+		if getRec.Code != http.StatusOK {
+			t.Fatalf("GET signature directory status=%d body=%s", getRec.Code, getRec.Body.String())
+		}
+		if ct := getRec.Header().Get("Content-Type"); ct != "application/http-message-signatures-directory+json" {
+			t.Fatalf("unexpected Content-Type: %q", ct)
+		}
+		if cc := getRec.Header().Get("Cache-Control"); cc != "public, max-age=300" {
+			t.Fatalf("unexpected Cache-Control: %q", cc)
+		}
+		if strings.Contains(getRec.Body.String(), privB64) {
+			t.Fatalf("directory endpoint leaked private key!")
+		}
+		var dirDoc struct {
+			Keys []struct {
+				Kty   string `json:"kty"`
+				Crv   string `json:"crv"`
+				KeyID string `json:"kid"`
+				X     string `json:"x"`
+				Use   string `json:"use"`
+				Alg   string `json:"alg"`
+			} `json:"keys"`
+		}
+		if err := json.Unmarshal(getRec.Body.Bytes(), &dirDoc); err != nil {
+			t.Fatalf("decode directory JWKS: %v", err)
+		}
+		if len(dirDoc.Keys) != 1 || dirDoc.Keys[0].Kty != "OKP" || dirDoc.Keys[0].Crv != "Ed25519" ||
+			dirDoc.Keys[0].KeyID != "agent-dir-k1" || dirDoc.Keys[0].X != pubB64 ||
+			dirDoc.Keys[0].Use != "sig" || dirDoc.Keys[0].Alg != "EdDSA" {
+			t.Fatalf("unexpected directory JWKS keys: %+v", dirDoc.Keys)
+		}
+
+		headReq := httptest.NewRequest(http.MethodHead, "/.well-known/http-message-signatures-directory", nil)
+		headRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(headRec, headReq)
+		if headRec.Code != http.StatusOK || headRec.Body.Len() != 0 ||
+			headRec.Header().Get("Content-Type") != "application/http-message-signatures-directory+json" {
+			t.Fatalf("HEAD signature directory failed: code=%d len=%d ct=%q", headRec.Code, headRec.Body.Len(), headRec.Header().Get("Content-Type"))
+		}
+
+		postReq := httptest.NewRequest(http.MethodPost, "/.well-known/http-message-signatures-directory", nil)
+		postRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(postRec, postReq)
+		if postRec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("expected 405 for POST signature directory, got %d", postRec.Code)
+		}
+	}
+
+	// 2. Agent Passport allowed_actions: ["order:read"] allows order:read and rejects sms:send.
+	scopedPassport, err := agentpass.SignPassport(priv, agentpass.PassportClaims{
+		Version:         1,
+		KeyID:           "agent-dir-k1",
+		JTI:             "jti_order_only_1",
+		AgentID:         "agt_order_bot",
+		AllowedSitekeys: []string{"wy_shop_api"},
+		AllowedActions:  []string{"order:read"},
+		QPSLimit:        50,
+		IssuedAt:        fixedNow.Add(-10 * time.Second).Unix(),
+		ExpiresAt:       fixedNow.Add(10 * time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("SignPassport scoped: %v", err)
+	}
+
+	{
+		allowReq := httptest.NewRequest(http.MethodPost, "/v1/siteverify", strings.NewReader(`{"secret":"sec_shop_api","expected_action":"order:read"}`))
+		allowReq.Header.Set("Content-Type", "application/json")
+		allowReq.Header.Set(agentpass.HeaderAgentPass, scopedPassport)
+		allowRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(allowRec, allowReq)
+		var resp verifyResponse
+		_ = json.Unmarshal(allowRec.Body.Bytes(), &resp)
+		if !resp.Success || resp.PrincipalType != "verified_agent" || resp.Action != "order:read" {
+			t.Fatalf("expected order:read allowed for agent passport, got %+v", resp)
+		}
+	}
+
+	{
+		form := url.Values{}
+		form.Set("secret", "sec_shop_api")
+		form.Set("response", scopedPassport)
+		form.Set("action", "sms:send")
+		denyReq := httptest.NewRequest(http.MethodPost, "/v1/siteverify", strings.NewReader(form.Encode()))
+		denyReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		denyRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(denyRec, denyReq)
+		if denyRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK on agent_action_not_allowed, got %d", denyRec.Code)
+		}
+		var resp verifyResponse
+		_ = json.Unmarshal(denyRec.Body.Bytes(), &resp)
+		if resp.Success || resp.Reason != "agent_action_not_allowed" ||
+			len(resp.ErrorCodes) != 1 || resp.ErrorCodes[0] != "agent-action-not-allowed" {
+			t.Fatalf("expected agent_action_not_allowed rejection, got %+v", resp)
+		}
+	}
+}

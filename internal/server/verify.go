@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"crypto/subtle"
 	"encoding/json"
 	"net/http"
 	"net/netip"
@@ -25,6 +26,8 @@ var (
 	errInternalError        = []string{"internal-error"}
 	errTimeoutOrDuplicate   = []string{"timeout-or-duplicate"}
 	errBadRequest           = []string{"bad-request"}
+	errActionMismatch       = []string{"action-mismatch"}
+	errPayloadHashMismatch  = []string{"payload-hash-mismatch"}
 
 	errAgentBlocked       = []string{"agent-blocked"}
 	errAgentPowRequired   = []string{"agent-pow-required"}
@@ -32,6 +35,7 @@ var (
 	errAgentExpired       = []string{"agent-passport-expired"}
 	errAgentRevoked       = []string{"agent-passport-revoked"}
 	errAgentSitekeyDenied = []string{"agent-sitekey-not-allowed"}
+	errAgentActionDenied  = []string{"agent-action-not-allowed"}
 	errAgentRateLimited   = []string{"agent-rate-limited"}
 )
 
@@ -46,16 +50,19 @@ var reasonToErrorCodes = map[string][]string{
 	"invalid_pow_solution":          errInvalidInputResponse,
 	"invalid_signature":             errInvalidInputResponse,
 	"unsupported_provider":          errBadRequest,
+	"action_mismatch":               errActionMismatch,
+	"payload_hash_mismatch":         errPayloadHashMismatch,
 }
 
 var agentReasonToErrorCodes = map[string][]string{
-	"invalid_format":      errInvalidAgentPass,
-	"unknown_key":         errInvalidAgentPass,
-	"invalid_signature":   errInvalidAgentPass,
-	"expired":             errAgentExpired,
-	"revoked":             errAgentRevoked,
-	"sitekey_not_allowed": errAgentSitekeyDenied,
-	"agent_rate_limited":  errAgentRateLimited,
+	"invalid_format":           errInvalidAgentPass,
+	"unknown_key":              errInvalidAgentPass,
+	"invalid_signature":        errInvalidAgentPass,
+	"expired":                  errAgentExpired,
+	"revoked":                  errAgentRevoked,
+	"sitekey_not_allowed":      errAgentSitekeyDenied,
+	"agent_action_not_allowed": errAgentActionDenied,
+	"agent_rate_limited":       errAgentRateLimited,
 }
 
 type verifyTokenField struct {
@@ -149,18 +156,22 @@ func parseFlexInt64String(s string) flexInt64 {
 }
 
 type verifyRequest struct {
-	Secret         string           `json:"secret"`
-	Response       verifyTokenField `json:"response"`
-	Token          verifyTokenField `json:"token"`
-	Payload        verifyTokenField `json:"payload"`
-	CaptchaToken   verifyTokenField `json:"captcha_token"`
-	Sitekey        string           `json:"sitekey"`
-	Provider       string           `json:"provider"`
-	RemoteIP       string           `json:"remoteip"`
-	IdempotencyKey string           `json:"idempotency_key"`
-	SolveMs        flexInt64        `json:"solve_ms"`
-	ElapsedMs      flexInt64        `json:"elapsed_ms"`
-	Took           flexInt64        `json:"took"`
+	Secret              string           `json:"secret"`
+	Response            verifyTokenField `json:"response"`
+	Token               verifyTokenField `json:"token"`
+	Payload             verifyTokenField `json:"payload"`
+	CaptchaToken        verifyTokenField `json:"captcha_token"`
+	Sitekey             string           `json:"sitekey"`
+	Provider            string           `json:"provider"`
+	RemoteIP            string           `json:"remoteip"`
+	IdempotencyKey      string           `json:"idempotency_key"`
+	ExpectedAction      string           `json:"expected_action"`
+	Action              string           `json:"action"`
+	ExpectedPayloadHash string           `json:"expected_payload_hash"`
+	PayloadHash         string           `json:"payload_hash"`
+	SolveMs             flexInt64        `json:"solve_ms"`
+	ElapsedMs           flexInt64        `json:"elapsed_ms"`
+	Took                flexInt64        `json:"took"`
 }
 
 func (req *verifyRequest) extractToken() any {
@@ -179,6 +190,24 @@ func (req *verifyRequest) extractToken() any {
 	return nil
 }
 
+func (req *verifyRequest) effectiveExpectedAction() string {
+	if v := strings.TrimSpace(req.ExpectedAction); v != "" {
+		return v
+	}
+	return strings.TrimSpace(req.Action)
+}
+
+func (req *verifyRequest) effectiveExpectedPayloadHash() string {
+	v := strings.TrimSpace(req.ExpectedPayloadHash)
+	if v == "" {
+		v = strings.TrimSpace(req.PayloadHash)
+	}
+	if v == "" {
+		return ""
+	}
+	return strings.ToLower(v)
+}
+
 type verifyResponse struct {
 	Success       bool     `json:"success"`
 	OK            bool     `json:"ok"`
@@ -188,6 +217,7 @@ type verifyResponse struct {
 	ChallengeTS   string   `json:"challenge_ts"`
 	Hostname      string   `json:"hostname"`
 	Provider      string   `json:"provider"`
+	Action        string   `json:"action,omitempty"`
 	ErrorCodes    []string `json:"error-codes"`
 	PrincipalType string   `json:"principal_type,omitempty"`
 	AgentID       string   `json:"agent_id,omitempty"`
@@ -234,12 +264,13 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 
 	rawToken := req.extractToken()
 	rawTokenStr, _ := rawToken.(string)
+	expectedAction := req.effectiveExpectedAction()
 
 	// Agent Passport / RFC 9421 fast path.
 	agentPassHeader := strings.TrimSpace(r.Header.Get(agentpass.HeaderAgentPass))
 	hasRFC9421 := strings.TrimSpace(r.Header.Get("Signature-Input")) != "" && strings.TrimSpace(r.Header.Get("Signature")) != ""
 	if agentPassHeader != "" || agentpass.IsPassportToken(rawTokenStr) || hasRFC9421 {
-		s.handleVerifyAgent(w, r, sk, agentPassHeader, rawTokenStr, now)
+		s.handleVerifyAgent(w, r, sk, agentPassHeader, rawTokenStr, expectedAction, now)
 		return
 	}
 
@@ -274,6 +305,27 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 			codes = errInvalidInputResponse
 		}
 		writeJSON(w, http.StatusOK, buildVerifyResponse(false, res.Reason, res.ChallengeID, res.Provider, sk.PrimaryHostname, now, codes))
+		return
+	}
+
+	if expectedAction != "" && subtle.ConstantTimeCompare([]byte(res.Action), []byte(expectedAction)) != 1 {
+		s.metrics.IncRejected()
+		s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
+		if rec := s.getUsage(); rec != nil {
+			rec.RecordRejected(sk.Sitekey, now)
+		}
+		writeJSON(w, http.StatusOK, buildVerifyResponse(false, "action_mismatch", res.ChallengeID, res.Provider, sk.PrimaryHostname, now, errActionMismatch))
+		return
+	}
+
+	expectedPayloadHash := req.effectiveExpectedPayloadHash()
+	if expectedPayloadHash != "" && subtle.ConstantTimeCompare([]byte(res.PayloadHash), []byte(expectedPayloadHash)) != 1 {
+		s.metrics.IncRejected()
+		s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
+		if rec := s.getUsage(); rec != nil {
+			rec.RecordRejected(sk.Sitekey, now)
+		}
+		writeJSON(w, http.StatusOK, buildVerifyResponse(false, "payload_hash_mismatch", res.ChallengeID, res.Provider, sk.PrimaryHostname, now, errPayloadHashMismatch))
 		return
 	}
 
@@ -312,6 +364,7 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 		rec.RecordVerifiedWithSolveMs(sk.Sitekey, now, solveMs)
 	}
 	resp := buildVerifyResponse(true, "verified", res.ChallengeID, res.Provider, sk.PrimaryHostname, now, nil)
+	resp.Action = res.Action
 	resp.PrincipalType = "human"
 	resp.AuthMethod = res.Provider
 	if adaptive.IsSolveSpeedAnomalous(sk.Difficulty, solveMs) {
@@ -336,7 +389,7 @@ func resolveVerifyClientIP(cfg *config.Config, r *http.Request, remoteIP string)
 	return netip.Addr{}
 }
 
-func (s *Server) handleVerifyAgent(w http.ResponseWriter, r *http.Request, sk config.SitekeyConfig, agentPassHeader, rawTokenStr string, now time.Time) {
+func (s *Server) handleVerifyAgent(w http.ResponseWriter, r *http.Request, sk config.SitekeyConfig, agentPassHeader, rawTokenStr, expectedAction string, now time.Time) {
 	switch sk.EffectiveAgentPolicy() {
 	case config.AgentPolicyBlockAgents:
 		s.metrics.IncRejected()
@@ -375,9 +428,9 @@ func (s *Server) handleVerifyAgent(w http.ResponseWriter, r *http.Request, sk co
 
 	var ares agentpass.VerifyResult
 	if agentPassHeader != "" {
-		ares = rt.AgentVerifier.VerifyPassport(agentPassHeader, sk.Sitekey, now)
+		ares = rt.AgentVerifier.VerifyPassportWithAction(agentPassHeader, sk.Sitekey, expectedAction, now)
 	} else if agentpass.IsPassportToken(rawTokenStr) {
-		ares = rt.AgentVerifier.VerifyPassport(rawTokenStr, sk.Sitekey, now)
+		ares = rt.AgentVerifier.VerifyPassportWithAction(rawTokenStr, sk.Sitekey, expectedAction, now)
 	} else {
 		ares = rt.AgentVerifier.VerifyRFC9421Request(r, sk.Sitekey, now)
 	}
@@ -389,6 +442,7 @@ func (s *Server) handleVerifyAgent(w http.ResponseWriter, r *http.Request, sk co
 			rec.RecordVerified(sk.Sitekey, now)
 		}
 		resp := buildVerifyResponse(true, "verified", ares.JTI, ares.AuthMethod, sk.PrimaryHostname, now, nil)
+		resp.Action = expectedAction
 		resp.PrincipalType = agentpass.PrincipalVerifiedAgent
 		resp.AgentID = ares.AgentID
 		resp.AuthMethod = ares.AuthMethod
@@ -542,6 +596,10 @@ func parseVerifyForm(trimmed string) (verifyRequest, error) {
 	req.Provider = vals.Get("provider")
 	req.RemoteIP = vals.Get("remoteip")
 	req.IdempotencyKey = vals.Get("idempotency_key")
+	req.ExpectedAction = vals.Get("expected_action")
+	req.Action = vals.Get("action")
+	req.ExpectedPayloadHash = vals.Get("expected_payload_hash")
+	req.PayloadHash = vals.Get("payload_hash")
 	req.SolveMs = parseFlexInt64String(vals.Get("solve_ms"))
 	req.ElapsedMs = parseFlexInt64String(vals.Get("elapsed_ms"))
 	req.Took = parseFlexInt64String(vals.Get("took"))

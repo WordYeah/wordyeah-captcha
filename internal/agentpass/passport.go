@@ -38,6 +38,7 @@ type PassportClaims struct {
 	AgentID         string   `json:"agent_id"`
 	OwnerID         string   `json:"owner_id"`
 	AllowedSitekeys []string `json:"allowed_sitekeys"`
+	AllowedActions  []string `json:"allowed_actions,omitempty"`
 	QPSLimit        int      `json:"qps_limit"`
 	IssuedAt        int64    `json:"iat"`
 	ExpiresAt       int64    `json:"exp"`
@@ -150,6 +151,12 @@ func SignPassport(priv ed25519.PrivateKey, claims PassportClaims) (string, error
 
 // VerifyPassport verifies a wy_ap_v1 signed Agent Passport token for sitekey at now.
 func (v *Verifier) VerifyPassport(token string, sitekey string, now time.Time) VerifyResult {
+	return v.VerifyPassportWithAction(token, sitekey, "", now)
+}
+
+// VerifyPassportWithAction verifies a wy_ap_v1 signed Agent Passport token for sitekey
+// and enforces least-privilege allowed_actions isolation when expectedAction is non-empty.
+func (v *Verifier) VerifyPassportWithAction(token, sitekey, expectedAction string, now time.Time) VerifyResult {
 	res := VerifyResult{AuthMethod: AuthMethodPassportV1}
 	if v == nil {
 		res.Reason = "unknown_key"
@@ -232,6 +239,11 @@ func (v *Verifier) VerifyPassport(token string, sitekey string, now time.Time) V
 	}
 	if len(tk.entry.AllowedSitekeys) > 0 && !sitekeyAllowed(tk.entry.AllowedSitekeys, sitekey) {
 		res.Reason = "sitekey_not_allowed"
+		return res
+	}
+
+	if !actionAllowed(claims.AllowedActions, expectedAction) {
+		res.Reason = "agent_action_not_allowed"
 		return res
 	}
 
@@ -499,6 +511,51 @@ func BuildWellKnownAgentDoc(publicBaseURL string, keys []PublicKeyEntry) []byte 
 	return b
 }
 
+type signatureDirectoryJWK struct {
+	Kty   string `json:"kty"`
+	Crv   string `json:"crv"`
+	KeyID string `json:"kid"`
+	X     string `json:"x"`
+	Use   string `json:"use"`
+	Alg   string `json:"alg"`
+}
+
+type signatureDirectoryDoc struct {
+	Keys []signatureDirectoryJWK `json:"keys"`
+}
+
+// BuildSignatureDirectoryDoc builds the IETF RFC 9421 / Web Bot Auth HTTP Message
+// Signatures Directory JWKS JSON body for GET /.well-known/http-message-signatures-directory.
+// Only validated raw 32-byte Ed25519 public keys are emitted; private keys are never included.
+func BuildSignatureDirectoryDoc(keys []PublicKeyEntry) []byte {
+	pubKeys := make([]signatureDirectoryJWK, 0, len(keys))
+	seen := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		kid := strings.TrimSpace(k.KeyID)
+		if kid == "" {
+			continue
+		}
+		if _, dup := seen[kid]; dup {
+			continue
+		}
+		pub, err := decodeEd25519PublicKey(k.PublicKey)
+		if err != nil {
+			continue
+		}
+		seen[kid] = struct{}{}
+		pubKeys = append(pubKeys, signatureDirectoryJWK{
+			Kty:   "OKP",
+			Crv:   "Ed25519",
+			KeyID: kid,
+			X:     base64.RawURLEncoding.EncodeToString(pub),
+			Use:   "sig",
+			Alg:   "EdDSA",
+		})
+	}
+	b, _ := json.Marshal(signatureDirectoryDoc{Keys: pubKeys})
+	return b
+}
+
 func (v *Verifier) allowQPS(bucketKey string, qps int, now time.Time) bool {
 	if qps <= 0 {
 		return true
@@ -561,6 +618,25 @@ func sitekeyAllowed(allowed []string, sitekey string) bool {
 		}
 	}
 	return false
+}
+
+func actionAllowed(allowed []string, expectedAction string) bool {
+	expected := strings.TrimSpace(expectedAction)
+	if expected == "" || len(allowed) == 0 {
+		return true
+	}
+	target := []byte(expected)
+	matched := false
+	for _, entry := range allowed {
+		cand := strings.TrimSpace(entry)
+		if cand == "*" {
+			return true
+		}
+		if subtle.ConstantTimeCompare([]byte(cand), target) == 1 {
+			matched = true
+		}
+	}
+	return matched
 }
 
 func decodeEd25519PublicKey(raw string) (ed25519.PublicKey, error) {
