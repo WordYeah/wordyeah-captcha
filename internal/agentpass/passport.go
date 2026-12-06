@@ -425,14 +425,17 @@ func (v *Verifier) VerifyRFC9421Request(r *http.Request, sitekey string, now tim
 }
 
 type wellKnownEndpoints struct {
-	Issue      string `json:"issue"`
-	SiteVerify string `json:"siteverify"`
-	Widget     string `json:"widget"`
+	Issue              string `json:"issue"`
+	SiteVerify         string `json:"siteverify"`
+	Widget             string `json:"widget"`
+	SignatureDirectory string `json:"signature_directory"`
 }
 
 type wellKnownHeaders struct {
 	AgentPassport string   `json:"agent_passport"`
 	RFC9421       []string `json:"rfc9421"`
+	PrivacyPass   string   `json:"privacy_pass"`
+	TraceContext  string   `json:"trace_context"`
 }
 
 type wellKnownComputeToAccess struct {
@@ -451,6 +454,7 @@ type wellKnownJWK struct {
 type wellKnownAgentDoc struct {
 	SchemaVersion   string                   `json:"schema_version"`
 	Service         string                   `json:"service"`
+	Standards       []string                 `json:"standards"`
 	AuthMethods     []string                 `json:"auth_methods"`
 	PoWProtocols    []string                 `json:"pow_protocols"`
 	Endpoints       wellKnownEndpoints       `json:"endpoints"`
@@ -489,16 +493,20 @@ func BuildWellKnownAgentDoc(publicBaseURL string, keys []PublicKeyEntry) []byte 
 	doc := wellKnownAgentDoc{
 		SchemaVersion: "1.0",
 		Service:       "wordyeah-captcha",
-		AuthMethods:   []string{"wordyeah-agent-passport-v1", "rfc9421-ed25519"},
+		Standards:     []string{"RFC-9421", "RFC-9457", "RFC-9576", "RFC-9578", "W3C-Trace-Context", "WCAG-2.2-AA"},
+		AuthMethods:   []string{"wordyeah-agent-passport-v1", "rfc9421-ed25519", "rfc9421-federated-directory", "ietf-privacy-pass-v1"},
 		PoWProtocols:  []string{"wordyeah-pow-v2", "altcha-sha256-v1", "cap-sha256-v1"},
 		Endpoints: wellKnownEndpoints{
-			Issue:      base + "/v1/public/challenge/issue",
-			SiteVerify: base + "/v1/siteverify",
-			Widget:     base + "/v1/public/widget.js",
+			Issue:              base + "/v1/public/challenge/issue",
+			SiteVerify:         base + "/v1/siteverify",
+			Widget:             base + "/v1/public/widget.js",
+			SignatureDirectory: base + WellKnownSignaturesDirectoryPath,
 		},
 		Headers: wellKnownHeaders{
 			AgentPassport: HeaderAgentPass,
-			RFC9421:       []string{"Signature-Input", "Signature"},
+			RFC9421:       []string{"Signature-Input", "Signature", HeaderSignatureAgent},
+			PrivacyPass:   "Authorization: PrivateToken",
+			TraceContext:  "traceparent",
 		},
 		ComputeToAccess: wellKnownComputeToAccess{
 			Enabled:             true,

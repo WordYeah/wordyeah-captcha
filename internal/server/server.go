@@ -23,6 +23,7 @@ import (
 	"github.com/wordyeah/wordyeah-captcha/internal/controlplane"
 	wycrypto "github.com/wordyeah/wordyeah-captcha/internal/crypto"
 	"github.com/wordyeah/wordyeah-captcha/internal/metrics"
+	"github.com/wordyeah/wordyeah-captcha/internal/privacypass"
 	"github.com/wordyeah/wordyeah-captcha/internal/store"
 	"github.com/wordyeah/wordyeah-captcha/web"
 )
@@ -70,6 +71,7 @@ type usageHolder struct {
 type Server struct {
 	cfg            *config.Config
 	runtime        atomic.Pointer[controlplane.RuntimeState]
+	ppVerifier     atomic.Pointer[privacypass.Verifier]
 	usage          atomic.Pointer[usageHolder]
 	dirMu          sync.RWMutex
 	dirClient      *agentpass.DirectoryClient
@@ -146,6 +148,9 @@ func (s *Server) SetRuntimeState(st *controlplane.RuntimeState) {
 		return
 	}
 	s.runtime.Store(st)
+	if v := buildPrivacyPassVerifier(st.AgentPublicKeys); v != nil {
+		s.ppVerifier.Store(v)
+	}
 }
 
 // RuntimeState returns the currently active immutable RuntimeState.

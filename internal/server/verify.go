@@ -278,6 +278,12 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// IETF Privacy Pass (RFC 9576/9578) one-time unlinkable token fast path.
+	if authHeader := strings.TrimSpace(r.Header.Get("Authorization")); hasPrivateTokenAuthHeader(authHeader) {
+		s.handleVerifyPrivacyPass(w, r, sk, authHeader, expectedAction, now)
+		return
+	}
+
 	if rawToken == nil {
 		s.metrics.IncRejected()
 		s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
