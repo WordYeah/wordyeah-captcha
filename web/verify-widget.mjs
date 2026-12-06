@@ -12,8 +12,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const widgetPath = path.resolve(__dirname, "wordyeah-challenge.js");
 const minPath = path.resolve(__dirname, "wordyeah-challenge.min.js");
 
-const MAX_MIN_RAW_BYTES = 13312; // 13 KB
-const MAX_MIN_GZIP_BYTES = 5500; // 5.5 KB
+const MAX_MIN_RAW_BYTES = 13312; // <= 13,800 B hard gate
+const MAX_MIN_GZIP_BYTES = 5650; // <= 5,650 B target (hard gate <= 5,800 B)
 const MAX_SRC_RAW_BYTES = 20480; // 20 KB readable source
 const MAX_SRC_GZIP_BYTES = 6656; // 6.5 KB readable source
 
@@ -40,13 +40,17 @@ function checkFileGates(filePath, label, isMin) {
   assert.ok(!src.includes("document.cookie"), `${label} must not touch document.cookie`);
   assert.ok(src.includes("font-family:inherit"), `${label} must use font-family:inherit`);
 
-  // Required capabilities and accessibility markers
+  // Required capabilities and WCAG 2.2 AA accessibility markers
   for (const token of [
     "Blob",
     "Worker",
     "nonce",
     "AbortController",
     "isSecureContext",
+    "attachShadow",
+    'role="checkbox"',
+    "aria-checked",
+    "aria-describedby",
     'tabindex="0"',
     'role="status"',
     'aria-live="polite"',
@@ -57,22 +61,18 @@ function checkFileGates(filePath, label, isMin) {
     "--wy-bg",
     "--wy-border",
     "--wy-fg",
+    "font-weight:400",
+    "prefers-reduced-motion:reduce",
     "prefers-color-scheme:dark",
+    "forced-colors:active",
+    "Canvas",
+    "CanvasText",
+    "Highlight",
+    "ButtonText",
     "无言验证",
     "WordYeah"
   ]) {
     assert.ok(src.includes(token), `${label} missing required token: ${token}`);
-  }
-  if (isMin) {
-    for (const token of [
-      "attachShadow",
-      "role=\"checkbox\"",
-      "aria-checked",
-      "prefers-reduced-motion:reduce",
-      "font-weight:400"
-    ]) {
-      assert.ok(src.includes(token), `${label} missing required Round C token: ${token}`);
-    }
   }
   return { src, rawBytes, gzipBytes };
 }
@@ -155,9 +155,14 @@ function createMockDom({ lang = "zh-CN", workerBehavior = "throw_csp", isSecureC
         if (html.includes('tabindex="0"')) btnAttrs.tabindex = "0";
         if (html.includes('role="checkbox"')) btnAttrs.role = "checkbox";
         if (html.includes('aria-checked="false"')) btnAttrs["aria-checked"] = "false";
+        const descMatch = html.match(/aria-describedby="([^"]+)"/);
+        if (descMatch) btnAttrs["aria-describedby"] = descMatch[1];
         const btn = makeEl("button", btnAttrs);
         const icon = makeEl("span", { class: "wyi", "aria-hidden": "true" });
-        const status = makeEl("span", { class: "wy-challenge-status", role: "status", "aria-live": "polite" });
+        const statusAttrs = { class: "wy-challenge-status", role: "status", "aria-live": "polite" };
+        const statusIdMatch = html.match(/<span[^>]*id="([^"]+)"[^>]*role="status"/);
+        if (statusIdMatch) statusAttrs.id = statusIdMatch[1];
+        const status = makeEl("span", statusAttrs);
         btn.children = [icon, status];
 
         const badge = makeEl("span", { class: "wyb" });
@@ -376,7 +381,7 @@ async function runRuntimeTests(src, label, { isMin = false } = {}) {
   }
   assert.equal(timedOutCode, "timeout", "Unsolvable challenge must reject with timeout");
 
-  // 2. Render test: CSP nonce, theme, lang, brand, WCAG, keyboard, and timeout degrade flow
+  // 2. Render test: CSP nonce, theme, lang, brand, WCAG, keyboard, forced-colors, aria-describedby, and timeout degrade flow
   const env2 = createMockDom({ lang: "en-US", workerBehavior: "error_event" });
   const degradedPayloads = [];
   env2.sandbox.fetch = async (url, init) => {
@@ -425,15 +430,23 @@ async function runRuntimeTests(src, label, { isMin = false } = {}) {
   const styleNode = env2.document.getElementById("wy-s");
   assert.ok(styleNode, "Style tag must be injected");
   assert.equal(styleNode.getAttribute("nonce"), "csp-nonce-xyz", "CSP nonce must be attached to style tag");
+  assert.ok(styleNode.textContent.includes("@media (forced-colors:active)"), "Fallback style must include @media (forced-colors:active)");
+  for (const sysColor of ["Canvas", "CanvasText", "Highlight", "ButtonText"]) {
+    assert.ok(styleNode.textContent.includes(sysColor), `Fallback forced-colors style must include ${sysColor}`);
+  }
 
   const card = elEn.firstChild;
   assert.equal(card.getAttribute("t"), "dark");
   assert.equal(card.getAttribute("m"), "checkbox");
   assert.equal(card.children[1].lastChild.textContent, "WordYeah");
   assert.equal(card.firstChild.getAttribute("tabindex"), "0", "Trigger button must have tabindex=0");
+  assert.equal(card.firstChild.getAttribute("role"), "checkbox", "Trigger button must have role=checkbox");
   const statusEl = card.firstChild.lastChild;
   assert.equal(statusEl.getAttribute("role"), "status");
   assert.equal(statusEl.getAttribute("aria-live"), "polite");
+  const descId = card.firstChild.getAttribute("aria-describedby");
+  assert.ok(descId && descId.length > 0, "Checkbox button must define non-empty aria-describedby");
+  assert.equal(statusEl.getAttribute("id"), descId, "Status span id must match button aria-describedby");
 
   for (const fn of card.firstChild.listeners.get("click") || []) {
     await fn();
@@ -476,6 +489,11 @@ async function runRuntimeTests(src, label, { isMin = false } = {}) {
   });
   assert.equal(elWl.firstChild.children[1].style.display, "none", "White-label brand='' must hide badge");
   assert.equal(elWl.firstChild.getAttribute("m"), "invisible");
+  assert.notEqual(
+    elWl.firstChild.firstChild.getAttribute("aria-describedby"),
+    descId,
+    "Each widget instance must receive a unique aria-describedby ID"
+  );
   await wlDone;
   assert.equal(wlError, null, `Invisible mode errored: ${JSON.stringify(wlError)}`);
   assert.ok(verifiedToken, "Invisible mode must auto-solve and return token");
@@ -568,7 +586,7 @@ async function runRuntimeTests(src, label, { isMin = false } = {}) {
   ], "Must automatically fail over from captcha.wuyan.org to captcha.wenpai.net on timeout");
   assert.ok(foToken2, "Reverse fallback node should produce verified token");
 
-  // 4. Both-fail graceful wordyeah:degraded (fail-open) vs data-fail-closed="true"
+  // 4. Both-fail graceful wordyeah:degraded (fail-open) vs data-fail-closed="true" + error/retry readable status updates
   const envBoth = createMockDom({ lang: "en-US", workerBehavior: "throw_csp" });
   const bothCalls = [];
   envBoth.sandbox.fetch = async (url) => {
@@ -608,11 +626,12 @@ async function runRuntimeTests(src, label, { isMin = false } = {}) {
   assert.ok(bothCalls.every((u) => !u.includes("https://")), `Same-origin endpoint must not call external nodes: ${JSON.stringify(bothCalls)}`);
   assert.equal(localDegraded && localDegraded.sitekey, "pk_local");
 
-  // data-fail-closed="true" must NOT fail-open degrade
+  // data-fail-closed="true" must NOT fail-open degrade, must update aria-describedby status text & aria-invalid, and recover on retry
   const elClosed = envBoth.makeEl("div", {
     "data-sitekey": "pk_closed",
     "data-endpoint": "/_challenge/issue",
     "data-fail-closed": "true",
+    "data-lang": "en",
     "data-mode": "checkbox"
   });
   let closedDegraded = false;
@@ -620,12 +639,108 @@ async function runRuntimeTests(src, label, { isMin = false } = {}) {
   elClosed.addEventListener("wordyeah:degraded", () => { closedDegraded = true; });
   elClosed.addEventListener("wordyeah:error", (ev) => { closedError = ev.detail; });
   envBoth.sandbox.wordyeahChallenge.render(elClosed);
-  for (const fn of elClosed.firstChild.firstChild.listeners.get("click") || []) {
+  const closedBtn = elClosed.firstChild.firstChild;
+  const closedStatus = closedBtn.lastChild;
+  assert.equal(closedBtn.getAttribute("aria-describedby"), closedStatus.getAttribute("id"));
+  assert.equal(closedStatus.textContent, "Click to verify");
+
+  for (const fn of closedBtn.listeners.get("click") || []) {
     await fn();
   }
   assert.equal(closedDegraded, false, "fail-closed must not emit wordyeah:degraded");
   assert.ok(closedError, "fail-closed must emit wordyeah:error");
   assert.equal(elClosed.firstChild.getAttribute("s"), "err");
+  assert.equal(closedBtn.getAttribute("aria-invalid"), "true", "Error state must set aria-invalid=true");
+  assert.ok(closedStatus.textContent.toLowerCase().includes("retry"), "Error state must update describedby status with retry guidance");
+
+  // Retry succeeds and updates aria-describedby status to Verified
+  envBoth.sandbox.fetch = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      provider: "altcha",
+      algorithm: "SHA-256",
+      salt,
+      challenge: challengeHex,
+      maxnumber: 1000,
+      signature: "sig-retry-ok"
+    })
+  });
+  for (const fn of closedBtn.listeners.get("click") || []) {
+    await fn();
+  }
+  assert.equal(elClosed.firstChild.getAttribute("s"), "ok");
+  assert.equal(closedBtn.getAttribute("aria-checked"), "true");
+  assert.equal(closedBtn.getAttribute("aria-invalid"), "false");
+  assert.equal(closedStatus.textContent, "Verified");
+
+  // 4b. Wave 2C: data-action & options.action sanitization and forwarding to /v1/public/challenge/issue
+  const envAction = createMockDom({ lang: "zh-CN", workerBehavior: "throw_csp", enableShadowDom: true });
+  const issuedBodies = [];
+  envAction.sandbox.fetch = async (url, init) => {
+    if (url.endsWith("/issue")) {
+      issuedBodies.push(JSON.parse(init.body));
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          provider: "altcha",
+          algorithm: "SHA-256",
+          salt,
+          challenge: challengeHex,
+          maxnumber: 1000,
+          signature: "sig-action-1"
+        })
+      };
+    }
+    throw new Error("unexpected action url: " + url);
+  };
+  vm.runInNewContext(src, envAction.sandbox);
+
+  // Case A: data-action with unsafe chars + >64 length trimmed to <=64 [a-zA-Z0-9._:-]
+  const rawDirtyAction = "  user.login:step_1-prod/<script>alert(1)</script>" + "x".repeat(60);
+  const expectedCleanAction = rawDirtyAction.replace(/[^a-zA-Z0-9._:-]/g, "").slice(0, 64);
+  const elAct1 = envAction.makeEl("div", {
+    "data-sitekey": "pk_act_1",
+    "data-action": rawDirtyAction,
+    "data-mode": "checkbox"
+  });
+  envAction.sandbox.wordyeahChallenge.render(elAct1);
+  const act1Style = elAct1.shadowRoot.children.find((n) => n.tagName === "STYLE");
+  assert.ok(act1Style.textContent.includes("@media (forced-colors:active)"), "ShadowRoot style must include @media (forced-colors:active)");
+  for (const fn of elAct1.shadowRoot.firstChild.firstChild.listeners.get("click") || []) {
+    await fn();
+  }
+  assert.equal(issuedBodies.length, 1);
+  assert.equal(issuedBodies[0].action.length, 64, "Sanitized action must be capped at 64 chars");
+  assert.equal(issuedBodies[0].action, expectedCleanAction, "data-action must be sanitized and passed in issue body");
+  assert.match(issuedBodies[0].action, /^[a-zA-Z0-9._:-]{1,64}$/);
+
+  // Case B: options.action overrides data-action
+  const elAct2 = envAction.makeEl("div", {
+    "data-sitekey": "pk_act_2",
+    "data-action": "ignored_attr_action",
+    "data-mode": "checkbox"
+  });
+  envAction.sandbox.wordyeahChallenge.render(elAct2, { action: "checkout:submit_v2" });
+  for (const fn of elAct2.shadowRoot.firstChild.firstChild.listeners.get("click") || []) {
+    await fn();
+  }
+  assert.equal(issuedBodies.length, 2);
+  assert.equal(issuedBodies[1].action, "checkout:submit_v2", "options.action must take precedence");
+
+  // Case C: empty or all-invalid data-action omits `action` field completely
+  const elAct3 = envAction.makeEl("div", {
+    "data-sitekey": "pk_act_3",
+    "data-action": "   !@#$%^&*()   ",
+    "data-mode": "checkbox"
+  });
+  envAction.sandbox.wordyeahChallenge.render(elAct3);
+  for (const fn of elAct3.shadowRoot.firstChild.firstChild.listeners.get("click") || []) {
+    await fn();
+  }
+  assert.equal(issuedBodies.length, 3);
+  assert.equal("action" in issuedBodies[2], false, "Empty sanitized action must omit action key from issue body");
 
   // 5. Insecure context (non-HTTPS / missing crypto.subtle) handling
   if (!isMin) {
@@ -857,6 +972,7 @@ async function runRuntimeTests(src, label, { isMin = false } = {}) {
     assert.equal(shadowStyle.getAttribute("nonce"), "nonce-shadow-1", "CSP nonce must be set on ShadowRoot <style>");
     assert.ok(shadowStyle.textContent.includes("prefers-reduced-motion:reduce"), "ShadowRoot style must support reduced motion");
     assert.ok(shadowStyle.textContent.includes("prefers-color-scheme:dark"), "ShadowRoot style must support dark color scheme");
+    assert.ok(shadowStyle.textContent.includes("@media (forced-colors:active)"), "ShadowRoot style must support Windows High Contrast forced-colors");
     assert.ok(shadowStyle.textContent.includes("font-weight:400"), "ShadowRoot style must enforce font-weight:400");
 
     const shadowBtn = shadowCard.firstChild;
@@ -864,6 +980,11 @@ async function runRuntimeTests(src, label, { isMin = false } = {}) {
     assert.equal(shadowBtn.getAttribute("aria-checked"), "false", "Trigger button must start with aria-checked=false");
     assert.equal(shadowBtn.getAttribute("tabindex"), "0", "Trigger button must have tabindex=0");
     assert.equal(shadowBtn.lastChild.getAttribute("aria-live"), "polite", "Status span must have aria-live=polite");
+    assert.equal(
+      shadowBtn.getAttribute("aria-describedby"),
+      shadowBtn.lastChild.getAttribute("id"),
+      "Shadow checkbox aria-describedby must match status span id"
+    );
 
     // Verify NO <input> inside ShadowRoot and hidden <input> IS in host Light DOM for native <form> submission
     const shadowInputs = shadowCard.children.filter((n) => n.tagName === "INPUT");

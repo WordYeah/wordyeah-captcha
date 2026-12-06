@@ -11,6 +11,7 @@
   };
 
   var CSS =
+    ":host{display:block;width:100%}" +
     ".wyc button{all:unset;gap:10px;cursor:pointer}" +
     ".wyc,.wyc *{box-sizing:border-box;font-weight:400;box-shadow:none}" +
     ".wyc,.wyc button,.wyi{display:flex;align-items:center}" +
@@ -24,8 +25,10 @@
     "[s=ok] .wyi{color:#16a34a}[s=dg] .wyi{color:#b50}[s=err] .wyi{color:#d22}" +
     "[s=ok] .wyi::after{content:'✓'}[s=dg] .wyi::after,[s=err] .wyi::after{content:'!'}" +
     ".wyb{font-size:12px;color:var(--m)}@keyframes wys{to{rotate:360deg}}" +
+    "@media(prefers-reduced-motion:reduce){[s=busy] .wyi{animation:none}}" +
     darkRule(".wyc[t=dark]") +
-    "@media(prefers-color-scheme:dark){" + darkRule(".wyc[t=auto]") + "}";
+    "@media(prefers-color-scheme:dark){" + darkRule(".wyc[t=auto]") + "}" +
+    "@media (forced-colors:active){.wyc,.wyc[s=err]{forced-color-adjust:none;--a:Highlight;--m:CanvasText;--b:CanvasText;background:Canvas;color:CanvasText;border-color:CanvasText}.wyc button,.wyi,[s=dg] .wyi,[s=err] .wyi{color:ButtonText;border-color:ButtonText}[s=ok] .wyi{color:Highlight}}";
 
   var tick = function () { return new Promise(function (r) { setTimeout(r, 0); }); };
 
@@ -34,6 +37,10 @@
     if (ep.indexOf(NODE_CN) === 0) return NODE_GL + ep.slice(NODE_CN.length);
     if (ep.indexOf(NODE_GL) === 0) return NODE_CN + ep.slice(NODE_GL.length);
     return "";
+  }
+
+  function sanitizeAction(raw) {
+    return (typeof raw === "string" ? raw : "").replace(/[^a-zA-Z0-9._:-]/g, "").slice(0, 64);
   }
 
   function postJson(url, body, timeoutMs, keepalive) {
@@ -338,21 +345,13 @@
     };
 
     var nonce = getOpt("nonce");
-    if (!d.getElementById("wy-s") && d.head) {
-      var s0 = d.createElement("style");
-      s0.id = "wy-s";
-      if (nonce) setAttr(s0, "nonce", nonce);
-      s0.textContent = CSS;
-      d.head.appendChild(s0);
-    }
-
     var lg = lower(getOpt("lang") || "auto");
     var isZh = lg === "auto"
       ? lower((d.documentElement && d.documentElement.lang) || (g.navigator && g.navigator.language) || "zh").indexOf("zh") === 0
       : lg === "zh";
     var T = (isZh
-      ? "点击验证|验证中|验证已通过|失败，重试|兼容验证|无言验证|需 HTTPS 环境（已降级）"
-      : "Click to verify|Verifying|Verified|Failed, retry|Fallback|WordYeah|HTTPS required (degraded)"
+      ? "点击验证|验证中|验证已通过|验证失败，点击重试|兼容验证|无言验证|需 HTTPS 环境（已降级）"
+      : "Click to verify|Verifying|Verified|Failed, click to retry|Fallback|WordYeah|HTTPS required (degraded)"
     ).split("|");
 
     var theme = lower(getOpt("theme"));
@@ -362,6 +361,7 @@
     if (mode !== "auto" && mode !== "invisible") mode = "checkbox";
 
     var id = "wyc-" + (++seq);
+    var sid = id + "-s";
     var sk = getOpt("sitekey") || "";
     var ep = getOpt("endpoint") || getOpt("issueUrl") || "/v1/public/challenge/issue";
     var fep = resolveFallback(ep, getOpt("fallbackEndpoint") || "");
@@ -374,21 +374,49 @@
     var solveMs = rawMs > 0 ? rawMs : 5000;
     var failClosed = getOpt("failClosed") === "true" || o.failClosed === true;
     var reqProvider = getOpt("provider") || "";
+    var act = sanitizeAction(getOpt("action"));
 
     el.style.display = mode === "invisible" ? "none" : "block";
     el.style.width = "100%";
-    el.innerHTML =
-      '<div class="wy-challenge wyc" t="' + theme + '" m="' + mode + '">' +
-      '<button type="button" tabindex="0"><i class="wyi" aria-hidden="true"></i><span role="status" aria-live="polite"></span></button>' +
-      '<span class="wyb"><span></span></span>' +
-      '<input type="hidden">' +
-      "</div>";
 
-    var card = el.firstChild;
+    var sr = el.shadowRoot || (typeof el.attachShadow === "function" ? el.attachShadow({ mode: "open" }) : null);
+    var htmlHead =
+      '<div class="wy-challenge wyc" t="' + theme + '" m="' + mode + '">' +
+      '<button type="button" role="checkbox" aria-checked="false" aria-describedby="' + sid + '" tabindex="0"><i class="wyi" aria-hidden="true"></i><span id="' + sid + '" role="status" aria-live="polite"></span></button>' +
+      '<span class="wyb"><span></span></span>';
+    var card, field;
+    if (sr) {
+      sr.innerHTML = htmlHead + "</div>";
+      card = sr.firstChild;
+      var sShadow = d.createElement("style");
+      if (nonce) setAttr(sShadow, "nonce", nonce);
+      sShadow.textContent = CSS;
+      sr.appendChild(sShadow);
+      field = d.createElement("input");
+      setAttr(field, "type", "hidden");
+      field.type = "hidden";
+      field.name = inputName;
+      el.innerHTML = "";
+      el.appendChild(field);
+    } else {
+      if (!d.getElementById("wy-s") && d.head) {
+        var s0 = d.createElement("style");
+        s0.id = "wy-s";
+        if (nonce) setAttr(s0, "nonce", nonce);
+        s0.textContent = CSS;
+        d.head.appendChild(s0);
+      }
+      el.innerHTML = htmlHead + '<input type="hidden"></div>';
+      card = el.firstChild;
+      field = card.children[2];
+      field.name = inputName;
+    }
+
     var btn = card.children[0];
     var badge = card.children[1];
-    var field = card.children[2];
     var statusEl = btn.lastChild;
+    setAttr(btn, "aria-describedby", sid);
+    setAttr(statusEl, "id", sid);
     var busy = false;
     var provider = reqProvider || "altcha";
 
@@ -401,6 +429,8 @@
       statusEl.textContent = text;
       btn.disabled = !!disabled;
       setAttr(btn, "aria-busy", st === "busy");
+      setAttr(btn, "aria-checked", st === "ok");
+      setAttr(btn, "aria-invalid", st === "err");
     }
 
     function isInsecure() {
@@ -410,7 +440,6 @@
     setState("idle", T[0], false);
     if (brand) badge.lastChild.textContent = brand;
     else badge.style.display = "none";
-    field.name = inputName;
 
     async function degrade(reason, msg) {
       var meta = { id: id, sitekey: sk, reason: reason, degraded: true };
@@ -446,7 +475,9 @@
       busy = true;
       setState("busy", T[1], true);
       try {
-        var reqBody = reqProvider ? { sitekey: sk, provider: reqProvider } : { sitekey: sk };
+        var reqBody = { sitekey: sk };
+        if (reqProvider) reqBody.provider = reqProvider;
+        if (act) reqBody.action = act;
         var data = await issueChallenge(ep, fep, reqBody, fetchMs);
         var ch = data && data.challenge && data.challenge.salt ? data.challenge : data;
         provider = String((ch && ch.provider) || (data && data.provider) || provider || "altcha");
