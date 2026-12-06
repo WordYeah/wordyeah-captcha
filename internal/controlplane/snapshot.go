@@ -50,7 +50,14 @@ type RuntimeState struct {
 func NewStaticState(sitekeys []config.SitekeyConfig) *RuntimeState {
 	m := make(map[string]config.SitekeyConfig, len(sitekeys))
 	for _, sk := range sitekeys {
-		m[sk.Sitekey] = sk
+		cp := sk
+		if len(sk.AllowedOrigins) > 0 {
+			cp.AllowedOrigins = append([]string(nil), sk.AllowedOrigins...)
+		}
+		if len(sk.TrustedAgentDirectories) > 0 {
+			cp.TrustedAgentDirectories = append([]string(nil), sk.TrustedAgentDirectories...)
+		}
+		m[sk.Sitekey] = cp
 	}
 	return &RuntimeState{
 		Sitekeys: m,
@@ -63,7 +70,16 @@ func BuildRuntimeState(snap SnapshotPayload) (*RuntimeState, error) {
 		return nil, fmt.Errorf("unsupported snapshot schema_version: %d", snap.SchemaVersion)
 	}
 	sitekeys := make([]config.SitekeyConfig, len(snap.Sitekeys))
-	copy(sitekeys, snap.Sitekeys)
+	for i, sk := range snap.Sitekeys {
+		cp := sk
+		if len(sk.AllowedOrigins) > 0 {
+			cp.AllowedOrigins = append([]string(nil), sk.AllowedOrigins...)
+		}
+		if len(sk.TrustedAgentDirectories) > 0 {
+			cp.TrustedAgentDirectories = append([]string(nil), sk.TrustedAgentDirectories...)
+		}
+		sitekeys[i] = cp
+	}
 	if err := config.NormalizeSitekeys(sitekeys); err != nil {
 		return nil, fmt.Errorf("normalize snapshot sitekeys: %w", err)
 	}

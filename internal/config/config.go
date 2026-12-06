@@ -47,6 +47,8 @@ type SitekeyConfig struct {
 	PrimaryHostname         string   `json:"primary_hostname,omitempty"`
 	AgentPolicy             string   `json:"agent_policy,omitempty"`
 	AutoPilotEnabled        bool     `json:"autopilot_enabled,omitempty"`
+	RequireOrigin           bool     `json:"require_origin,omitempty"`
+	TrustedAgentDirectories []string `json:"trusted_agent_directories,omitempty"`
 }
 
 // EffectiveAgentPolicy returns the normalized agent policy (defaulting to allow_verified).
@@ -249,8 +251,47 @@ func NormalizeSitekeys(sitekeys []SitekeyConfig) error {
 		default:
 			return fmt.Errorf("sitekey %q has invalid agent_policy %q", sk.Sitekey, sk.AgentPolicy)
 		}
+		sk.TrustedAgentDirectories = normalizeTrustedAgentDirectories(sk.TrustedAgentDirectories)
 	}
 	return nil
+}
+
+func normalizeTrustedAgentDirectories(entries []string) []string {
+	if len(entries) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(entries))
+	out := make([]string, 0, len(entries))
+	for _, raw := range entries {
+		s := strings.ToLower(strings.TrimSpace(raw))
+		s = strings.TrimRight(s, "/")
+		if s == "" {
+			continue
+		}
+		if strings.HasPrefix(s, "https://") {
+			if u, err := parseStrictOriginURL(s); err == nil {
+				host := strings.ToLower(u.Hostname())
+				port := u.Port()
+				if strings.Contains(host, ":") {
+					host = "[" + host + "]"
+				}
+				if port != "" && port != "443" {
+					s = "https://" + host + ":" + port
+				} else {
+					s = "https://" + host
+				}
+			}
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func loadConfigFile(path string, cfg *Config) error {

@@ -170,3 +170,59 @@ sitekeys:
 		t.Fatalf("unexpected second sitekey: %+v", cfg.Sitekeys[1])
 	}
 }
+
+func TestParseYAMLRequireOriginAndTrustedAgentDirectories(t *testing.T) {
+	yamlSrc := `
+bind: "127.0.0.1:16197"
+hmac_secret: "test_secret_32_bytes_long_value!"
+sitekeys:
+  - sitekey: "wy_pk_fed_1"
+    secret: "wy_sk_fed_1"
+    require_origin: true
+    allowed_origins:
+      - "https://shop.example.com"
+    trusted_agent_directories:
+      - "  HTTPS://Agent.Example.COM/  "
+      - "https://agent.example.com:443"
+      - "  Bot.Partner.IO/  "
+      - "bot.partner.io"
+  - sitekey: "wy_pk_fed_2"
+    secret: "wy_sk_fed_2"
+    require_origin: false
+    trusted_agent_directories: ["https://Alpha.Agent.NET:8443/", "alpha.agent.net"]
+`
+	var cfg Config
+	if err := parseYAMLConfig(yamlSrc, &cfg); err != nil {
+		t.Fatalf("parseYAMLConfig failed: %v", err)
+	}
+	if err := cfg.Finalize(); err != nil {
+		t.Fatalf("Finalize failed: %v", err)
+	}
+	if len(cfg.Sitekeys) != 2 {
+		t.Fatalf("expected 2 sitekeys, got %d", len(cfg.Sitekeys))
+	}
+
+	sk1 := cfg.Sitekeys[0]
+	if !sk1.RequireOrigin {
+		t.Fatalf("expected sk1 RequireOrigin=true")
+	}
+	wantDirs1 := []string{"https://agent.example.com", "bot.partner.io"}
+	if len(sk1.TrustedAgentDirectories) != len(wantDirs1) ||
+		sk1.TrustedAgentDirectories[0] != wantDirs1[0] ||
+		sk1.TrustedAgentDirectories[1] != wantDirs1[1] {
+		t.Fatalf("unexpected normalized sk1 TrustedAgentDirectories: got %#v, want %#v",
+			sk1.TrustedAgentDirectories, wantDirs1)
+	}
+
+	sk2 := cfg.Sitekeys[1]
+	if sk2.RequireOrigin {
+		t.Fatalf("expected sk2 RequireOrigin=false")
+	}
+	wantDirs2 := []string{"https://alpha.agent.net:8443", "alpha.agent.net"}
+	if len(sk2.TrustedAgentDirectories) != len(wantDirs2) ||
+		sk2.TrustedAgentDirectories[0] != wantDirs2[0] ||
+		sk2.TrustedAgentDirectories[1] != wantDirs2[1] {
+		t.Fatalf("unexpected normalized sk2 TrustedAgentDirectories: got %#v, want %#v",
+			sk2.TrustedAgentDirectories, wantDirs2)
+	}
+}

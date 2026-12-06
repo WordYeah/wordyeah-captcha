@@ -135,12 +135,19 @@ func parseYAMLConfig(src string, cfg *Config) error {
 			continue
 		}
 
-		// Nested list items under allowed_origins.
+		// Nested list items under allowed_origins or trusted_agent_directories.
 		if subList == "allowed_origins" && strings.HasPrefix(trimmed, "- ") {
 			if currentSK == nil {
 				return fmt.Errorf("yaml line %d: list item without sitekey", lineNo+1)
 			}
 			currentSK.AllowedOrigins = append(currentSK.AllowedOrigins, unquoteYAML(strings.TrimSpace(trimmed[2:])))
+			continue
+		}
+		if subList == "trusted_agent_directories" && strings.HasPrefix(trimmed, "- ") {
+			if currentSK == nil {
+				return fmt.Errorf("yaml line %d: list item without sitekey", lineNo+1)
+			}
+			currentSK.TrustedAgentDirectories = append(currentSK.TrustedAgentDirectories, unquoteYAML(strings.TrimSpace(trimmed[2:])))
 			continue
 		}
 
@@ -211,6 +218,12 @@ func applySitekeyKV(sk *SitekeyConfig, line string, subList *string, lineNo int)
 			return fmt.Errorf("yaml line %d: invalid autopilot_enabled bool", lineNo)
 		}
 		sk.AutoPilotEnabled = b
+	case "require_origin":
+		b, err := strconv.ParseBool(unquoteYAML(val))
+		if err != nil {
+			return fmt.Errorf("yaml line %d: invalid require_origin bool", lineNo)
+		}
+		sk.RequireOrigin = b
 	case "enabled":
 		b, err := strconv.ParseBool(unquoteYAML(val))
 		if err != nil {
@@ -264,6 +277,12 @@ func applySitekeyKV(sk *SitekeyConfig, line string, subList *string, lineNo int)
 			sk.AllowedOrigins = parseInlineList(val)
 		} else {
 			*subList = "allowed_origins"
+		}
+	case "trusted_agent_directories":
+		if val != "" {
+			sk.TrustedAgentDirectories = parseInlineList(val)
+		} else {
+			*subList = "trusted_agent_directories"
 		}
 	default:
 		return fmt.Errorf("yaml line %d: unknown sitekey key %q", lineNo, key)

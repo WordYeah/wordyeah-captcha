@@ -193,3 +193,128 @@ func TestUsageAggregatorIdleHeartbeat(t *testing.T) {
 	mu.Unlock()
 	t.Fatalf("expected periodic Start loop to emit idle heartbeat, total received=%d", finalCount)
 }
+
+func TestUsageAggregatorAgentVerifiedAndSolveAnomaly(t *testing.T) {
+	const (
+		syncToken  = "agent-telemetry-token"
+		hmacSecret = "agent-telemetry-hmac-secret"
+	)
+
+	var (
+		mu        sync.Mutex
+		failOnce  = true
+		received  []UsageBatch
+		rawBodies []string
+	)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/internal/v1/usage/batch" || r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		if !VerifySignature(hmacSecret, body, r.Header.Get(SignatureHeader)) {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if failOnce {
+			failOnce = false
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		var batch UsageBatch
+		if err := json.Unmarshal(body, &batch); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		received = append(received, batch)
+		rawBodies = append(rawBodies, string(body))
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer ts.Close()
+
+	fixedNow := time.Date(2026, 12, 6, 4, 30, 15, 0, time.UTC)
+	agg := NewUsageAggregator(config.ControlPlaneConfig{
+		URL:        ts.URL,
+		Token:      syncToken,
+		HMACSecret: hmacSecret,
+		NodeID:     "hk2-edge-01",
+		Region:     "global",
+	})
+	agg.nowFunc = func() time.Time { return fixedNow }
+	agg.retryBackoff = 5 * time.Millisecond
+	agg.maxRetries = 2
+
+	// Concurrent agent_verified & solve_anomaly increments, plus a bucket that ONLY has agent_verified.
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			agg.RecordAgentVerified("wy_pk_agent_only")
+			agg.RecordAgentVerified("wy_pk_mixed")
+			agg.RecordSolveAnomaly("wy_pk_mixed")
+		}()
+	}
+	wg.Wait()
+	agg.RecordIssued("wy_pk_human_only", fixedNow)
+
+	// Force a failed flush first (maxRetries=1) so requeue preservation of AgentVerified/SolveAnomaly is exercised!
+	agg.maxRetries = 1
+	if err := agg.FlushOnce(context.Background()); err == nil {
+		t.Fatalf("expected initial 503 flush failure to test requeue")
+	}
+	agg.RecordAgentVerified("wy_pk_mixed")
+
+	// Second FlushOnce succeeds and delivers merged counts.
+	if err := agg.FlushOnce(context.Background()); err != nil {
+		t.Fatalf("second FlushOnce failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(received) != 1 || len(received[0].Buckets) != 3 {
+		t.Fatalf("expected 1 batch with 3 buckets, got %+v", received)
+	}
+
+	bySitekey := make(map[string]UsageBucket, 3)
+	for _, b := range received[0].Buckets {
+		bySitekey[b.Sitekey] = b
+	}
+
+	agentOnly := bySitekey["wy_pk_agent_only"]
+	if agentOnly.AgentVerified != 10 || agentOnly.SolveAnomaly != 0 || agentOnly.Issued != 0 {
+		t.Fatalf("unexpected wy_pk_agent_only bucket: %+v", agentOnly)
+	}
+
+	mixed := bySitekey["wy_pk_mixed"]
+	if mixed.AgentVerified != 11 || mixed.SolveAnomaly != 10 {
+		t.Fatalf("unexpected wy_pk_mixed bucket after requeue+merge: %+v", mixed)
+	}
+
+	humanOnly := bySitekey["wy_pk_human_only"]
+	if humanOnly.Issued != 1 || humanOnly.AgentVerified != 0 || humanOnly.SolveAnomaly != 0 {
+		t.Fatalf("unexpected wy_pk_human_only bucket: %+v", humanOnly)
+	}
+
+	// Verify omitempty omits zero agent_verified / solve_anomaly on human_only bucket while serializing non-zero keys.
+	humanJSON, _ := json.Marshal(humanOnly)
+	if string(humanJSON) == "" || jsonContainsKey(humanJSON, "agent_verified") || jsonContainsKey(humanJSON, "solve_anomaly") {
+		t.Fatalf("expected omitempty to omit zero agent_verified/solve_anomaly, got %s", string(humanJSON))
+	}
+	mixedJSON, _ := json.Marshal(mixed)
+	if !jsonContainsKey(mixedJSON, "agent_verified") || !jsonContainsKey(mixedJSON, "solve_anomaly") {
+		t.Fatalf("expected non-zero agent_verified/solve_anomaly in JSON, got %s", string(mixedJSON))
+	}
+}
+
+func jsonContainsKey(raw []byte, key string) bool {
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return false
+	}
+	_, ok := m[key]
+	return ok
+}

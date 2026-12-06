@@ -402,3 +402,52 @@ func TestParseSnapshotAgentKeysAndAutoPilotFields(t *testing.T) {
 		t.Fatalf("expected error for invalid agent_policy")
 	}
 }
+
+func TestBuildRuntimeStateRequireOriginAndTrustedDirectories(t *testing.T) {
+	rawJSON := `{
+		"schema_version": 1,
+		"revision": 77,
+		"generated_at": "2026-12-06T00:00:00Z",
+		"sitekeys": [
+			{
+				"sitekey": "wy_pk_strict_fed",
+				"secret": "wy_sk_strict_fed",
+				"allowed_origins": ["https://strict.example.com"],
+				"require_origin": true,
+				"trusted_agent_directories": [
+					"HTTPS://Agent.OpenAI.Example/",
+					"https://agent.openai.example:443",
+					"Crawler.Anthropic.Example"
+				]
+			},
+			{
+				"sitekey": "wy_pk_legacy",
+				"secret": "wy_sk_legacy",
+				"allowed_origins": ["https://legacy.example.com"]
+			}
+		]
+	}`
+
+	rt, err := ParseSnapshot([]byte(rawJSON))
+	if err != nil {
+		t.Fatalf("ParseSnapshot failed: %v", err)
+	}
+	strictSK, ok := rt.Sitekeys["wy_pk_strict_fed"]
+	if !ok {
+		t.Fatalf("missing wy_pk_strict_fed in RuntimeState")
+	}
+	if !strictSK.RequireOrigin {
+		t.Fatalf("expected RequireOrigin=true on wy_pk_strict_fed")
+	}
+	wantDirs := []string{"https://agent.openai.example", "crawler.anthropic.example"}
+	if len(strictSK.TrustedAgentDirectories) != len(wantDirs) ||
+		strictSK.TrustedAgentDirectories[0] != wantDirs[0] ||
+		strictSK.TrustedAgentDirectories[1] != wantDirs[1] {
+		t.Fatalf("unexpected TrustedAgentDirectories: got %#v, want %#v", strictSK.TrustedAgentDirectories, wantDirs)
+	}
+
+	legacySK := rt.Sitekeys["wy_pk_legacy"]
+	if legacySK.RequireOrigin || len(legacySK.TrustedAgentDirectories) != 0 {
+		t.Fatalf("expected default false/empty on legacy sitekey, got %+v", legacySK)
+	}
+}

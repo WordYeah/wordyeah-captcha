@@ -28,15 +28,17 @@ const (
 // UsageBucket holds integer-only minute-aggregated counts for a single sitekey.
 // Visitor IPs, User-Agents, and form payloads are never recorded.
 type UsageBucket struct {
-	Sitekey     string `json:"sitekey"`
-	MinuteUTC   string `json:"minute_utc"`
-	Issued      int64  `json:"issued"`
-	Verified    int64  `json:"verified"`
-	Rejected    int64  `json:"rejected"`
-	Degraded    int64  `json:"degraded"`
-	RateLimited int64  `json:"rate_limited"`
-	Escalated   int64  `json:"escalated"`
-	AvgSolveMs  int64  `json:"avg_solve_ms,omitempty"`
+	Sitekey       string `json:"sitekey"`
+	MinuteUTC     string `json:"minute_utc"`
+	Issued        int64  `json:"issued"`
+	Verified      int64  `json:"verified"`
+	Rejected      int64  `json:"rejected"`
+	Degraded      int64  `json:"degraded"`
+	RateLimited   int64  `json:"rate_limited"`
+	Escalated     int64  `json:"escalated"`
+	AvgSolveMs    int64  `json:"avg_solve_ms,omitempty"`
+	AgentVerified int64  `json:"agent_verified,omitempty"`
+	SolveAnomaly  int64  `json:"solve_anomaly,omitempty"`
 }
 
 // UsageBatch matches the POST /internal/v1/usage/batch wire contract.
@@ -57,14 +59,16 @@ type usageKey struct {
 }
 
 type atomicBucket struct {
-	issued       atomic.Int64
-	verified     atomic.Int64
-	rejected     atomic.Int64
-	degraded     atomic.Int64
-	rateLimited  atomic.Int64
-	escalated    atomic.Int64
-	solveMsSum   atomic.Int64
-	solveMsCount atomic.Int64
+	issued        atomic.Int64
+	verified      atomic.Int64
+	rejected      atomic.Int64
+	degraded      atomic.Int64
+	rateLimited   atomic.Int64
+	escalated     atomic.Int64
+	solveMsSum    atomic.Int64
+	solveMsCount  atomic.Int64
+	agentVerified atomic.Int64
+	solveAnomaly  atomic.Int64
 }
 
 // UsageAggregator accumulates minute-level integer metrics per sitekey in memory
@@ -182,6 +186,37 @@ func (u *UsageAggregator) RecordEscalated(sitekey string, now time.Time) {
 	}
 }
 
+// RecordAgentVerified increments the agent_verified counter for sitekey at the current aggregator time.
+func (u *UsageAggregator) RecordAgentVerified(sitekey string) {
+	u.RecordAgentVerifiedAt(sitekey, u.currentNow())
+}
+
+// RecordAgentVerifiedAt increments the agent_verified counter for (sitekey, minute_utc).
+func (u *UsageAggregator) RecordAgentVerifiedAt(sitekey string, now time.Time) {
+	if b := u.getOrCreate(sitekey, now); b != nil {
+		b.agentVerified.Add(1)
+	}
+}
+
+// RecordSolveAnomaly increments the solve_anomaly counter for sitekey at the current aggregator time.
+func (u *UsageAggregator) RecordSolveAnomaly(sitekey string) {
+	u.RecordSolveAnomalyAt(sitekey, u.currentNow())
+}
+
+// RecordSolveAnomalyAt increments the solve_anomaly counter for (sitekey, minute_utc).
+func (u *UsageAggregator) RecordSolveAnomalyAt(sitekey string, now time.Time) {
+	if b := u.getOrCreate(sitekey, now); b != nil {
+		b.solveAnomaly.Add(1)
+	}
+}
+
+func (u *UsageAggregator) currentNow() time.Time {
+	if u != nil && u.nowFunc != nil {
+		return u.nowFunc().UTC()
+	}
+	return time.Now().UTC()
+}
+
 // PendingBuckets returns the number of active minute buckets buffered in memory.
 func (u *UsageAggregator) PendingBuckets() int {
 	u.mu.RLock()
@@ -190,6 +225,9 @@ func (u *UsageAggregator) PendingBuckets() int {
 }
 
 func (u *UsageAggregator) getOrCreate(sitekey string, now time.Time) *atomicBucket {
+	if u == nil {
+		return nil
+	}
 	sitekey = strings.TrimSpace(sitekey)
 	if sitekey == "" {
 		return nil
@@ -364,18 +402,21 @@ func (u *UsageAggregator) drainBuckets() []UsageBucket {
 			avgSolveMs = c.solveMsSum.Load() / cnt
 		}
 		b := UsageBucket{
-			Sitekey:     k.sitekey,
-			MinuteUTC:   time.Unix(k.minuteUnix, 0).UTC().Format(time.RFC3339),
-			Issued:      c.issued.Load(),
-			Verified:    c.verified.Load(),
-			Rejected:    c.rejected.Load(),
-			Degraded:    c.degraded.Load(),
-			RateLimited: c.rateLimited.Load(),
-			Escalated:   c.escalated.Load(),
-			AvgSolveMs:  avgSolveMs,
+			Sitekey:       k.sitekey,
+			MinuteUTC:     time.Unix(k.minuteUnix, 0).UTC().Format(time.RFC3339),
+			Issued:        c.issued.Load(),
+			Verified:      c.verified.Load(),
+			Rejected:      c.rejected.Load(),
+			Degraded:      c.degraded.Load(),
+			RateLimited:   c.rateLimited.Load(),
+			Escalated:     c.escalated.Load(),
+			AvgSolveMs:    avgSolveMs,
+			AgentVerified: c.agentVerified.Load(),
+			SolveAnomaly:  c.solveAnomaly.Load(),
 		}
 		if b.Issued == 0 && b.Verified == 0 && b.Rejected == 0 &&
-			b.Degraded == 0 && b.RateLimited == 0 && b.Escalated == 0 {
+			b.Degraded == 0 && b.RateLimited == 0 && b.Escalated == 0 &&
+			b.AgentVerified == 0 && b.SolveAnomaly == 0 {
 			continue
 		}
 		out = append(out, b)
@@ -416,6 +457,8 @@ func (u *UsageAggregator) requeue(failed []UsageBucket) {
 		c.degraded.Add(b.Degraded)
 		c.rateLimited.Add(b.RateLimited)
 		c.escalated.Add(b.Escalated)
+		c.agentVerified.Add(b.AgentVerified)
+		c.solveAnomaly.Add(b.SolveAnomaly)
 		if b.AvgSolveMs > 0 && b.Verified > 0 {
 			c.solveMsSum.Add(b.AvgSolveMs * b.Verified)
 			c.solveMsCount.Add(b.Verified)
