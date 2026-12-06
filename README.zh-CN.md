@@ -14,31 +14,74 @@
 - **兼容 Turnstile 核验接口**：`POST /v1/siteverify` 同时接受 `application/x-www-form-urlencoded` 与 `application/json`，返回标准 `success`、`challenge_ts`、`hostname` 与 `error-codes`。
 - **可控降级保护**：弱性能设备或网络超时可上报 `/_challenge/degrade`（返回 HTTP `202`），保留用户表单内容并转入人工审核队列。
 
-## 30 秒 Docker 快速启动
+## 10 秒单文件极速上手（`v0.9.2`）
 
-```bash
-export WORDYEAH_HMAC_SECRET="$(openssl rand -hex 32)"
-docker compose -f deploy/proxy/docker-compose.yml up -d
-curl -sS http://127.0.0.1:18765/healthz
+一键安装纯静态零依赖单二进制，自动探测国内 FeiCode 源（2 秒超时自动回退 GitHub 全球源）并强制校验 `SHA256SUMS.txt`：
+
+```sh
+curl -fsSL https://wuyan.org/install.sh | sh
+wordyeah-captcha -quickstart
 ```
 
-多副本集群启用 Redis 防重放：
+生产环境生成 `0600` 权限随机密钥配置并启动：
 
-```bash
-export WORDYEAH_HMAC_SECRET="$(openssl rand -hex 32)"
-export WORDYEAH_REDIS_ADDR="redis:6379"
-docker compose -f deploy/proxy/docker-compose.yml --profile redis up -d
+```sh
+wordyeah-captcha -init
+wordyeah-captcha -check-config -config wordyeah-captcha.yaml
+wordyeah-captcha -config wordyeah-captcha.yaml
 ```
 
-## 同源反向代理配置
+同时安装 `wordyeah-captcha` 与内嵌前端界面的 `wordyeah-console`，以及原子升级与回滚：
+
+```sh
+curl -fsSL https://wuyan.org/install.sh | sh -s -- --component all
+curl -fsSL https://wuyan.org/install.sh | sh -s -- --upgrade
+curl -fsSL https://wuyan.org/install.sh | sh -s -- --rollback
+```
+
+### 内网 / 离线环境部署
+
+从 [FeiCode Releases](https://feicode.com/wordyeah/wordyeah-captcha/releases/tag/v0.9.2) 或 [GitHub Releases](https://github.com/WordYeah/wordyeah-captcha/releases) 下载 `wordyeah-captcha-v0.9.2-linux-amd64.tar.gz`（或 `arm64`）与 `SHA256SUMS.txt` 拷入内网主机，零外网访问即可完成安装与 systemd 托管：
+
+```sh
+sha256sum -c SHA256SUMS.txt --ignore-missing
+sh install.sh --from-file ./wordyeah-captcha-v0.9.2-linux-amd64.tar.gz --systemd
+```
+
+### 15 秒全栈 Docker Compose（`deploy/quickstart`）
+
+一键生成 `0600` 权限 CSPRNG 密钥并联动启动 `wordyeah-captcha` 与 `wordyeah-console`（内嵌 SPA 界面 + 本地 PBKDF2 管理员登录）：
+
+```bash
+cd deploy/quickstart
+bash init-env.sh
+docker compose up -d
+# 多副本集群按需启用 Redis 防重放：
+# docker compose --profile redis up -d
+```
+
+### CLI 参数速查
+
+| 参数 | 说明 |
+| :--- | :--- |
+| `-version` | 输出版本号、`GOOS/GOARCH` 与内置标准清单 |
+| `-quickstart` | 零配置启动本地内存体验节点并打印随机 sitekey 与联调命令（支持 `-quickstart-bind`） |
+| `-init` | 生成 `0600` 权限初始 YAML 配置与 32 字节 CSPRNG 密钥（支持 `-init-out`、`-force`） |
+| `-check-config` | 不绑端口离线校验配置语法、密钥长度、有效 sitekey 与防重放日志目录可写性 |
+| `-healthcheck` | 探测 `/healthz` 接口（用于 `FROM scratch` 极简容器原生健康检查） |
+| `-config <path>` | 指定 YAML 或 JSON 配置文件路径 |
+
+## 同源反向代理与 Kubernetes 模板
 
 服务端建议仅监听回环地址 `127.0.0.1:18765`，在站点 HTTPS 域名（如 `captcha.wuyan.org`）下仅开放 `/_challenge/widget.js`、`/_challenge/issue` 与 `/_challenge/degrade`。公网入口必须对 `/_challenge/verify`、`/v1/siteverify`、`/v1/public/challenge/verify` 与 `/metrics` 返回 `404`。
 
 现成部署模板：
+- 全栈快速启动 Compose：[`deploy/quickstart/docker-compose.yml`](./deploy/quickstart/docker-compose.yml)
 - Nginx：[`deploy/proxy/nginx.conf`](./deploy/proxy/nginx.conf)
 - OpenResty：[`deploy/proxy/openresty.conf`](./deploy/proxy/openresty.conf)
 - Caddy 2：[`deploy/proxy/caddy.Caddyfile`](./deploy/proxy/caddy.Caddyfile)
-- Systemd：[`deploy/systemd/wordyeah-captcha.service`](./deploy/systemd/wordyeah-captcha.service)
+- 最小权限 Systemd：[`deploy/systemd/wordyeah-captcha.service`](./deploy/systemd/wordyeah-captcha.service)
+- Kubernetes 快速部署：[`deploy/k8s/quickstart.yaml`](./deploy/k8s/quickstart.yaml)
 
 ## 前端嵌入与 CSS 变量定制
 
