@@ -1,15 +1,22 @@
 # WordYeah Captcha example configuration (YAML)
 # Environment variables (WORDYEAH_*) override values defined in this file.
+# Tip: run `wordyeah-captcha -init` to generate a 0600 config with CSPRNG secrets,
+# and `wordyeah-captcha -check-config -config wordyeah-captcha.yaml` to validate.
 
 bind: "127.0.0.1:8080"
+
+# Generate with: openssl rand -hex 32 (minimum 16 bytes; 32 random hex bytes recommended)
 hmac_secret: "replace-with-a-strong-random-secret"
 hmac_previous_secrets: []
+
 trusted_proxies:
   - "127.0.0.1"
   - "::1"
 ip_whitelist:
   - "127.0.0.1"
-store_path: ""
+
+# Local append-only replay journal path (leave empty for in-memory replay store)
+store_path: "./wordyeah-replay.log"
 redis_addr: ""
 redis_db: 0
 widget_path: ""
@@ -18,11 +25,21 @@ sitekeys:
   - sitekey: "wy_example_site"
     secret: "wy_example_secret"
     enabled: true
-    provider: "altcha-sha256-v1"
+    # Supported PoW providers: "wordyeah-pow-v2" (recommended), "altcha-sha256-v1", "cap-sha256-v1"
+    provider: "wordyeah-pow-v2"
     allowed_origins:
       - "https://example.com"
       - "*.example.org"
+    # Require either Origin or Referer header on challenge issuance requests
+    require_origin: true
     maxnumber: 50000
     difficulty: 4
     ttl_seconds: 300
-    rate_limit_per_minute: 60
+    rate_limit_per_minute: 120
+    # Enable EWMA Auto-Pilot adaptive difficulty escalation under anomalous traffic
+    autopilot_enabled: true
+    # AI agent policy: "allow_verified" (RFC 9421 / Privacy Pass), "pow_only", or "block_agents"
+    agent_policy: "allow_verified"
+    # Optional federated RFC 9421 HTTP Message Signatures directory origins or hostnames
+    trusted_agent_directories:
+      - "https://agents.example.com"

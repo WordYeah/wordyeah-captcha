@@ -6,10 +6,11 @@ services:
       - "8080:8080"
     environment:
       WORDYEAH_BIND: "0.0.0.0:8080"
-      WORDYEAH_HMAC_SECRET: "${WORDYEAH_HMAC_SECRET:-replace-with-a-32-byte-random-secret}"
+      WORDYEAH_HMAC_SECRET: "${WORDYEAH_HMAC_SECRET:?run ./wordyeah-captcha -init or set WORDYEAH_HMAC_SECRET}"
       WORDYEAH_TRUSTED_PROXIES: "${WORDYEAH_TRUSTED_PROXIES:-127.0.0.1,::1,172.16.0.0/12}"
       WORDYEAH_STORE_PATH: "/data/replay.journal"
-      WORDYEAH_SITEKEYS_JSON: '${WORDYEAH_SITEKEYS_JSON:-[{"sitekey":"wy_demo_site","secret":"wy_demo_secret","provider":"altcha-sha256-v1","allowed_origins":["http://localhost:8080","https://example.com"],"maxnumber":50000,"difficulty":4,"ttl_seconds":300,"rate_limit_per_minute":60}]}'
+      WORDYEAH_REDIS_ADDR: "${WORDYEAH_REDIS_ADDR:-}"
+      WORDYEAH_SITEKEYS_JSON: '${WORDYEAH_SITEKEYS_JSON:-[{"sitekey":"wy_demo_site","secret":"wy_demo_secret","provider":"wordyeah-pow-v2","allowed_origins":["http://localhost:8080","https://example.com"],"maxnumber":50000,"difficulty":4,"ttl_seconds":300,"rate_limit_per_minute":120}]}'
     volumes:
       - wordyeah-data:/data
     read_only: true

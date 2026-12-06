@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -12,61 +14,52 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/wordyeah/wordyeah-captcha/internal/adaptive"
 	"github.com/wordyeah/wordyeah-captcha/internal/config"
 	"github.com/wordyeah/wordyeah-captcha/internal/controlplane"
-	wycrypto "github.com/wordyeah/wordyeah-captcha/internal/crypto"
-	"github.com/wordyeah/wordyeah-captcha/internal/metrics"
-	"github.com/wordyeah/wordyeah-captcha/internal/server"
 	"github.com/wordyeah/wordyeah-captcha/internal/store"
 )
 
-var version = "dev"
+var version = "v0.9.2"
 
 func main() {
-	var (
-		configPath  string
-		healthcheck bool
-	)
-	flag.StringVar(&configPath, "config", "", "Path to YAML or JSON config file (overrides WORDYEAH_CONFIG_FILE)")
-	flag.BoolVar(&healthcheck, "healthcheck", false, "Run an HTTP health check against the configured bind address and exit")
-	flag.Parse()
-
-	cfg, err := config.Load(configPath)
+	flags, err := parseFlags(os.Args[1:], os.Stderr)
 	if err != nil {
-		log.Fatalf("wordyeah-captcha: config error: %v", err)
-	}
-
-	if healthcheck {
-		if err := runHealthcheck(cfg.Bind); err != nil {
-			fmt.Fprintf(os.Stderr, "healthcheck failed: %v\n", err)
-			os.Exit(1)
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
 		}
-		os.Exit(0)
+		fmt.Fprintf(os.Stderr, "wordyeah-captcha: %v\n", err)
+		os.Exit(2)
 	}
 
-	keyRing, err := wycrypto.NewKeyRing(cfg.HMACSecret, cfg.HMACPreviousSecrets)
+	if handled, code := runOneshotCLI(flags, version, os.Stdout, os.Stderr); handled {
+		os.Exit(code)
+	}
+
+	var cfg *config.Config
+	if flags.quickstart {
+		cfg, err = buildQuickstartConfig(flags.quickstartBind)
+		if err != nil {
+			log.Fatalf("wordyeah-captcha: quickstart init error: %v", err)
+		}
+	} else {
+		cfg, err = config.Load(flags.configPath)
+		if err != nil {
+			log.Fatalf("wordyeah-captcha: config error: %v", err)
+		}
+	}
+
+	srv, replayStore, keyRing, err := newServerComponents(cfg)
 	if err != nil {
-		log.Fatalf("wordyeah-captcha: hmac keyring error: %v", err)
+		log.Fatalf("wordyeah-captcha: %v", err)
 	}
 	if keyRing.IsEphemeral() {
 		log.Printf("WARNING: WORDYEAH_HMAC_SECRET is unset; using an ephemeral 32-byte key (tokens will not survive restart)")
-	}
-
-	replayStore, err := initStore(cfg)
-	if err != nil {
-		log.Fatalf("wordyeah-captcha: store init error: %v", err)
 	}
 	defer func() {
 		if err := replayStore.Close(); err != nil {
 			log.Printf("wordyeah-captcha: store close error: %v", err)
 		}
 	}()
-
-	challengeSvc := wycrypto.NewService(keyRing)
-	limiter := adaptive.NewLimiter()
-	reg := metrics.NewRegistry()
-	srv := server.New(cfg, challengeSvc, replayStore, limiter, reg)
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	defer bgCancel()
@@ -101,8 +94,14 @@ func main() {
 		usageAgg.Start(bgCtx)
 	}
 
+	ln, err := net.Listen("tcp", cfg.Bind)
+	if err != nil {
+		log.Fatalf("wordyeah-captcha: listen error on %s: %v", cfg.Bind, err)
+	}
+	boundAddr := ln.Addr().String()
+
 	httpServer := &http.Server{
-		Addr:              cfg.Bind,
+		Addr:              boundAddr,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
@@ -110,10 +109,14 @@ func main() {
 		IdleTimeout:       60 * time.Second,
 	}
 
+	if flags.quickstart && len(cfg.Sitekeys) > 0 {
+		log.Print(formatQuickstartBanner(boundAddr, cfg.Sitekeys[0]))
+	}
+
 	errCh := make(chan error, 1)
 	go func() {
-		log.Printf("wordyeah-captcha listening on %s (store=%s, sitekeys=%d)", cfg.Bind, replayStore.Name(), len(srv.RuntimeState().Sitekeys))
-		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Printf("wordyeah-captcha listening on %s (store=%s, sitekeys=%d)", boundAddr, replayStore.Name(), len(srv.RuntimeState().Sitekeys))
+		if err := httpServer.Serve(ln); err != nil && err != http.ErrServerClosed {
 			errCh <- err
 		}
 	}()
