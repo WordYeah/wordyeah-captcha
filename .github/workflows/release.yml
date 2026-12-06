@@ -26,28 +26,22 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Run verification gates
         run: |
           go vet ./...
           go test -race -count=1 ./...
           node web/verify-widget.mjs
+          node --test sdk/agent-fetch/test.mjs
+          python3 -m unittest discover -s sdk/python-agent -v
 
-      - name: Cross-build static binaries
+      - name: Cross-build static binaries and offline tarballs
         run: |
-          mkdir -p dist
-          TAG="${GITHUB_REF_NAME}"
-          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do
-            os="${target%/*}"
-            arch="${target#*/}"
-            ext=""
-            if [ "$os" = "windows" ]; then ext=".exe"; fi
-            GOOS="$os" GOARCH="$arch" CGO_ENABLED=0 go build \
-              -trimpath \
-              -ldflags="-s -w -X main.version=${TAG}" \
-              -o "dist/wordyeah-captcha-${TAG}-${os}-${arch}${ext}" \
-              ./cmd/wordyeah-captcha
-          done
-          (cd dist && sha256sum wordyeah-captcha-* > SHA256SUMS.txt)
+          bash scripts/build-release.sh "${GITHUB_REF_NAME}" dist
           ls -lh dist
 
       - name: Publish GitHub Release
