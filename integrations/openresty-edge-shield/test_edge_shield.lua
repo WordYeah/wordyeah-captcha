@@ -64,6 +64,10 @@ local function new_mock_ngx(cfg)
                 local entry = self._store[key]
                 return entry and entry.val or nil
             end,
+            set = function(self, key, val, ttl)
+                self._store[key] = { val = val, ttl = ttl }
+                return true, nil
+            end,
         }
     end
 
@@ -549,7 +553,7 @@ do
     assert_eq(high_asn.score, 65, "missing Accept-Language (+20) + high ASN (+45) == 65")
 end
 
--- 5d. Agent Passport (wy_ap_v1.) & RFC 9421 bypass HTML PoW wall cleanly
+-- 5d. Agent Passport (wy_ap_v1.) & RFC 9421 MUST fail closed unless explicitly opted-in and verified
 do
     local mock_ap = new_mock_ngx({
         headers = {
@@ -564,21 +568,90 @@ do
             geoip2_data_asn = "AS14061",
         },
     })
-    local edge_ap = shield.compute_edge_risk({ ngx = mock_ap })
-    assert_true(edge_ap.agent_bypass, "compute_edge_risk flags valid wy_ap_v1. Agent Passport")
-    assert_eq(edge_ap.score, 0, "verified-format Agent Passport receives score 0")
-    assert_eq(edge_ap.asn_risk, "datacenter", "ASN risk still accurately reported for telemetry")
 
-    local gate_ap = shield.enforce_edge_clearance({
+    -- Default (allow_agent_pass omitted): unverified header MUST NOT zero risk score or bypass PoW gate.
+    local edge_ap_default = shield.compute_edge_risk({ ngx = mock_ap })
+    assert_false(edge_ap_default.agent_bypass, "default compute_edge_risk does NOT bypass on unverified header")
+    assert_true(edge_ap_default.score > 0, "unverified Agent Passport retains datacenter ASN risk score")
+
+    local gate_ap_default = shield.enforce_edge_clearance({
         ngx = mock_ap,
         secret = SECRET,
         under_attack = true,
         protected_paths = { "/api/auth" },
+        challenge_status = 202,
     })
-    assert_true(gate_ap.allowed, "X-WordYeah-Agent-Pass bypasses HTML PoW interstitial")
-    assert_eq(gate_ap.reason, "bypass_agent_passport", "Agent Passport bypass reason")
-    assert_eq(mock_ap._exited_status(), nil, "ngx.exit not called for Agent Passport")
+    assert_eq(gate_ap_default, 202, "default enforce_edge_clearance challenges unverified Agent Passport")
 
+    -- Even with allow_agent_pass=true, missing verifier callback/subrequest MUST fail closed.
+    local gate_ap_noverifier = shield.enforce_edge_clearance({
+        ngx = mock_ap,
+        secret = SECRET,
+        under_attack = true,
+        protected_paths = { "/api/auth" },
+        allow_agent_pass = true,
+        challenge_status = 202,
+    })
+    assert_eq(gate_ap_noverifier, 202, "allow_agent_pass=true without verifier still fails closed")
+
+    -- With failing verifier callback: rejected and challenged.
+    local gate_ap_fail = shield.enforce_edge_clearance({
+        ngx = mock_ap,
+        secret = SECRET,
+        under_attack = true,
+        protected_paths = { "/api/auth" },
+        allow_agent_pass = true,
+        verify_agent = function() return false end,
+        challenge_status = 202,
+    })
+    assert_eq(gate_ap_fail, 202, "failing agent verifier challenges request")
+
+    -- With passing verifier callback + short positive cache: bypasses PoW and zeroes score.
+    local verify_calls = 0
+    local mock_ap_ok = new_mock_ngx({
+        headers = {
+            ["User-Agent"] = "WordYeah-ResearchAgent/1.0",
+            ["X-WordYeah-Agent-Pass"] = "wy_ap_v1.eyJhZ2VudF9pZCI6ImFndF8xIn0.c2lnbmF0dXJl",
+        },
+        var = {
+            uri = "/api/auth",
+            host = "example.com",
+            remote_addr = "159.89.10.20",
+            scheme = "https",
+            geoip2_data_asn = "AS14061",
+        },
+    })
+    local edge_ap = shield.compute_edge_risk({
+        ngx = mock_ap_ok,
+        allow_agent_pass = true,
+        verify_agent = function(method)
+            verify_calls = verify_calls + 1
+            return method == "agent_passport"
+        end,
+    })
+    assert_true(edge_ap.agent_bypass, "compute_edge_risk flags verified wy_ap_v1. Agent Passport")
+    assert_eq(edge_ap.score, 0, "verified Agent Passport receives score 0")
+    assert_eq(edge_ap.asn_risk, "datacenter", "ASN risk still accurately reported for telemetry")
+    assert_eq(verify_calls, 1, "verifier called once on cache miss")
+
+    -- Second check reuses positive shared_dict cache without calling verifier again.
+    local gate_ap = shield.enforce_edge_clearance({
+        ngx = mock_ap_ok,
+        secret = SECRET,
+        under_attack = true,
+        protected_paths = { "/api/auth" },
+        allow_agent_pass = true,
+        verify_agent = function()
+            verify_calls = verify_calls + 1
+            return false
+        end,
+    })
+    assert_true(gate_ap.allowed, "verified cached Agent Passport bypasses HTML PoW interstitial")
+    assert_eq(gate_ap.reason, "bypass_agent_passport", "Agent Passport bypass reason")
+    assert_eq(verify_calls, 1, "positive cache prevented redundant verify_agent call")
+    assert_eq(mock_ap_ok._exited_status(), nil, "ngx.exit not called for verified Agent Passport")
+
+    -- Verified RFC 9421 via OpenResty subrequest (`ngx.location.capture`).
     local mock_rfc = new_mock_ngx({
         headers = {
             ["User-Agent"] = "AutonomousCrawler/2.0",
@@ -587,16 +660,41 @@ do
         },
         var = { uri = "/wp-login.php", host = "example.com", remote_addr = "203.0.113.88", scheme = "https" },
     })
+    -- Unverified RFC 9421 fails closed by default.
+    local rfc_default_exit = shield.enforce_edge_clearance({
+        ngx = mock_rfc,
+        secret = SECRET,
+        under_attack = true,
+        protected_paths = { "/wp-login.php" },
+        challenge_status = 202,
+    })
+    assert_eq(rfc_default_exit, 202, "unverified RFC 9421 headers are challenged by default")
+
+    -- Verified RFC 9421 via subrequest succeeds.
+    local subreq_hits = 0
+    mock_rfc.HTTP_POST = 8
+    mock_rfc.location = {
+        capture = function(uri, opts)
+            subreq_hits = subreq_hits + 1
+            if uri == "/_wordyeah/verify-agent" then
+                return { status = 200, body = '{"success":true,"verified":true}' }
+            end
+            return { status = 403, body = '{"success":false}' }
+        end,
+    }
     local gate_rfc = shield.enforce_edge_clearance({
         ngx = mock_rfc,
         secret = SECRET,
         under_attack = true,
         protected_paths = { "/wp-login.php" },
+        allow_agent_pass = true,
+        agent_verify_subrequest = "/_wordyeah/verify-agent",
     })
-    assert_true(gate_rfc.allowed, "RFC 9421 signed request bypasses HTML PoW interstitial")
+    assert_true(gate_rfc.allowed, "subrequest-verified RFC 9421 request bypasses HTML PoW interstitial")
     assert_eq(gate_rfc.reason, "bypass_rfc9421_signature", "RFC 9421 bypass reason")
+    assert_eq(subreq_hits, 1, "subrequest verifier invoked once")
 
-    -- Malformed X-WordYeah-Agent-Pass (missing wy_ap_v1. prefix) MUST NOT bypass PoW gate
+    -- Malformed X-WordYeah-Agent-Pass (missing wy_ap_v1.<p>.<s> format) MUST NOT bypass PoW gate
     local mock_fake_ap = new_mock_ngx({
         headers = {
             ["User-Agent"] = "SpoofBot/1.0",
@@ -609,9 +707,51 @@ do
         secret = SECRET,
         under_attack = true,
         protected_paths = { "/wp-login.php" },
+        allow_agent_pass = true,
+        verify_agent = function() return true end,
         challenge_status = 202,
     })
     assert_eq(fake_exit, 202, "malformed Agent Passport header is challenged by PoW gate")
+end
+
+-- 5e. handle_edge_pass fails closed on ANY shared_dict:add() error (e.g. "no memory" or missing dict)
+do
+    local now = 1796400000
+    local nonce = "abcdef0123456789abcdef0123456789"
+    local tok = shield.sign_challenge_token(SECRET, now + 120, nonce, 2, "example.com")
+    local sol = solve_pow(nonce, 2)
+    assert_true(sol ~= nil, "solved PoW for fail-closed replay test")
+
+    local mock_nomem = new_mock_ngx({
+        now = now + 1,
+        method = "POST",
+        body = "token=" .. tok .. "&solution=" .. tostring(sol),
+        var = { uri = "/_challenge/edge-pass", host = "example.com", scheme = "https" },
+    })
+    mock_nomem.shared["wordyeah_edge"].add = function()
+        return false, "no memory"
+    end
+    local nomem_code = shield.handle_edge_pass({
+        ngx = mock_nomem,
+        secret = SECRET,
+        pow_difficulty = 2,
+    })
+    assert_eq(nomem_code, 503, "shared_dict 'no memory' error fails closed with HTTP 503")
+    assert_eq(mock_nomem.header["Set-Cookie"], nil, "no clearance cookie minted on shared_dict error")
+
+    local mock_nodict = new_mock_ngx({
+        now = now + 1,
+        method = "POST",
+        with_shared_dict = false,
+        body = "token=" .. tok .. "&solution=" .. tostring(sol),
+        var = { uri = "/_challenge/edge-pass", host = "example.com", scheme = "https" },
+    })
+    local nodict_code = shield.handle_edge_pass({
+        ngx = mock_nodict,
+        secret = SECRET,
+        pow_difficulty = 2,
+    })
+    assert_eq(nodict_code, 503, "missing shared_dict in handle_edge_pass fails closed with HTTP 503")
 end
 
 -- ============================================================================

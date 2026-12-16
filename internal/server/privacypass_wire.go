@@ -122,7 +122,6 @@ func (s *Server) handleVerifyPrivacyPass(w http.ResponseWriter, r *http.Request,
 			cid = "pp:" + res.NonceHash[:16]
 		}
 		resp := buildVerifyResponse(true, "verified", cid, "ietf-privacy-pass-v1", sk.PrimaryHostname, now, nil)
-		resp.Action = expectedAction
 		resp.PrincipalType = "human"
 		resp.AuthMethod = "privacy_pass"
 		writeJSON(w, http.StatusOK, resp)

@@ -37,8 +37,9 @@ func (c *Config) IsWhitelistedIP(addr netip.Addr) bool {
 }
 
 // ExtractClientIP extracts the client IP from an HTTP request.
-// X-Forwarded-For (first hop) and X-Real-IP are only trusted when the direct peer
-// address belongs to TrustedProxies.
+// Proxy headers are only trusted when the direct peer belongs to TrustedProxies.
+// X-Forwarded-For is walked from right to left, skipping trusted proxy hops and
+// returning the first untrusted client IP to prevent leftmost-header spoofing.
 func (c *Config) ExtractClientIP(r *http.Request) netip.Addr {
 	peer := parseRemoteAddr(r.RemoteAddr)
 	if !peer.IsValid() {
@@ -47,10 +48,36 @@ func (c *Config) ExtractClientIP(r *http.Request) netip.Addr {
 	if !c.IsTrustedProxy(peer) {
 		return peer
 	}
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		first := strings.TrimSpace(strings.Split(xff, ",")[0])
-		if ip := parseIPString(first); ip.IsValid() {
-			return ip
+	if xffVals := r.Header.Values("X-Forwarded-For"); len(xffVals) > 0 {
+		var rightmostTrusted netip.Addr
+		for vi := len(xffVals) - 1; vi >= 0; vi-- {
+			parts := strings.Split(xffVals[vi], ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				hop := strings.TrimSpace(parts[i])
+				if hop == "" {
+					continue
+				}
+				ip := parseIPString(hop)
+				if !ip.IsValid() {
+					// Stop walking left if an untrusted/malformed hop is encountered.
+					if rightmostTrusted.IsValid() {
+						return rightmostTrusted
+					}
+					return peer
+				}
+				if !c.IsTrustedProxy(ip) {
+					return ip
+				}
+				rightmostTrusted = ip
+			}
+		}
+		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+			if ip := parseIPString(xri); ip.IsValid() && !c.IsTrustedProxy(ip) {
+				return ip
+			}
+		}
+		if rightmostTrusted.IsValid() {
+			return rightmostTrusted
 		}
 	}
 	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {

@@ -520,10 +520,7 @@ local EDGE_ASN_RISK_SCORES = {
 
 local AGENT_PASS_PREFIX = "wy_ap_v1."
 
--- Detects verified-agent authentication headers (WordYeah Agent Passport or RFC 9421).
--- Returns (true, "agent_passport" | "rfc9421") when syntactically valid credentials
--- are present so OpenResty forwards the request directly to origin /siteverify.
-function M.detect_agent_auth(headers, ctx)
+local function extract_agent_auth_candidate(headers, ctx)
     ctx = ctx or {}
     local agent_pass = ctx.agent_pass
     if agent_pass == nil then
@@ -531,9 +528,8 @@ function M.detect_agent_auth(headers, ctx)
     else
         agent_pass = trim(tostring(agent_pass))
     end
-    if agent_pass ~= "" and starts_with(agent_pass, AGENT_PASS_PREFIX)
-        and #agent_pass > #AGENT_PASS_PREFIX and not find(agent_pass, "%s") then
-        return true, "agent_passport"
+    if agent_pass ~= "" and match(agent_pass, "^wy_ap_v1%.[^%.%s]+%.[^%.%s]+$") then
+        return "agent_passport", agent_pass
     end
 
     local sig_input = ctx.signature_input
@@ -549,10 +545,85 @@ function M.detect_agent_auth(headers, ctx)
         sig = trim(tostring(sig))
     end
     if sig_input ~= "" and sig ~= "" then
-        return true, "rfc9421"
+        return "rfc9421", sig_input .. "\n" .. sig
     end
 
-    return false, nil
+    return nil, nil
+end
+
+local function verify_agent_via_subrequest(n, subreq_uri, agent_method, headers, ctx)
+    if not (n and n.location and n.location.capture) then
+        return false
+    end
+    local opts = {
+        method = n.HTTP_POST or 8,
+    }
+    if type(ctx.agent_verify_body) == "string" then
+        opts.body = ctx.agent_verify_body
+    end
+    local ok_cap, res = pcall(n.location.capture, subreq_uri, opts)
+    if not ok_cap or type(res) ~= "table" or res.status ~= 200 then
+        return false
+    end
+    local body = tostring(res.body or "")
+    if match(body, '"success"%s*:%s*true') or match(body, '"verified"%s*:%s*true') then
+        return true
+    end
+    return false
+end
+
+-- Verifies AI Agent credentials (WordYeah Agent Passport or RFC 9421).
+-- Fails closed unless an explicit verifier callback (`ctx.verify_agent`) or
+-- OpenResty verification subrequest (`ctx.agent_verify_subrequest`, e.g.
+-- `/_wordyeah/verify-agent` proxied to wordyeah-captcha) confirms validity.
+-- Never returns true for unverified client headers.
+function M.detect_agent_auth(headers, ctx)
+    ctx = ctx or {}
+    local agent_method, credential = extract_agent_auth_candidate(headers, ctx)
+    if not agent_method then
+        return false, nil
+    end
+
+    local n = get_ngx(ctx)
+    local dict_name = ctx.shared_dict or "wordyeah_edge"
+    local shared_dict = n and n.shared and n.shared[dict_name]
+
+    local cache_ttl = tonumber(ctx.agent_verify_cache_ttl)
+    if cache_ttl == nil then
+        cache_ttl = 30
+    end
+    if cache_ttl > 120 then
+        cache_ttl = 120
+    end
+
+    local cache_key = nil
+    if agent_method == "agent_passport" and cache_ttl > 0 and shared_dict and shared_dict.get then
+        cache_key = "agent_ok:ap:" .. M.sha256_hex(credential)
+        local ok_get, cached = pcall(shared_dict.get, shared_dict, cache_key)
+        if ok_get and (cached == true or cached == 1) then
+            return true, agent_method
+        end
+    end
+
+    local verified = false
+    if type(ctx.verify_agent) == "function" then
+        local ok_fn, res = pcall(ctx.verify_agent, agent_method, headers, ctx)
+        verified = (ok_fn and res == true)
+    elseif type(ctx.agent_verify_subrequest) == "string" and ctx.agent_verify_subrequest ~= "" then
+        verified = verify_agent_via_subrequest(n, ctx.agent_verify_subrequest, agent_method, headers, ctx)
+    else
+        -- Fail closed: unverified headers must never bypass Edge PoW or zero risk score.
+        return false, nil
+    end
+
+    if not verified then
+        return false, nil
+    end
+
+    if cache_key and shared_dict and shared_dict.set then
+        pcall(shared_dict.set, shared_dict, cache_key, true, cache_ttl)
+    end
+    return true, agent_method
 end
 
 local function normalize_asn(raw)
@@ -761,7 +832,7 @@ function M.compute_edge_risk(ctx)
         asn_risk = M.resolve_asn_risk(raw_asn, ctx)
     end
 
-    if ctx.allow_agent_pass ~= false then
+    if ctx.allow_agent_pass == true then
         local is_agent, agent_method = M.detect_agent_auth(headers, ctx)
         if is_agent then
             return {
@@ -1109,10 +1180,10 @@ function M.enforce_edge_clearance(opts)
         return { allowed = true, reason = bypass_reason }
     end
 
-    -- 1b. Pass verified-format AI Agent credentials (X-WordYeah-Agent-Pass: wy_ap_v1.*
-    --     or RFC 9421 Signature-Input + Signature) directly to origin /siteverify
-    --     without trapping non-browser agents behind the HTML PoW interstitial.
-    if opts.allow_agent_pass ~= false then
+    -- 1b. Pass cryptographically verified AI Agent credentials (opt-in via
+    --     allow_agent_pass=true plus verify_agent / agent_verify_subrequest)
+    --     without trapping verified non-browser agents behind the HTML PoW interstitial.
+    if opts.allow_agent_pass == true then
         local is_agent, agent_method = M.detect_agent_auth(headers, opts)
         if is_agent then
             return {
@@ -1297,15 +1368,25 @@ function M.handle_edge_pass(opts)
         return send_json(403, '{"ok":false,"error":"invalid_pow"}')
     end
 
-    -- Single-use replay check via lua_shared_dict (fail-open on dict error).
+    -- Single-use replay check via lua_shared_dict (fail closed on any dict error).
     local dict_name = opts.shared_dict or "wordyeah_edge"
     local shared_dict = n and n.shared and n.shared[dict_name]
     local challenge_ttl = tonumber(opts.challenge_ttl) or 120
-    if shared_dict and shared_dict.add then
-        local ok_call, added, err = pcall(shared_dict.add, shared_dict, "used:" .. ch_nonce, true, challenge_ttl)
-        if ok_call and not added and err == "exists" then
+    if not shared_dict or not shared_dict.add then
+        log_msg(n, "ERR", "lua_shared_dict '" .. tostring(dict_name) .. "' unavailable in handle_edge_pass; failing closed")
+        return send_json(503, '{"ok":false,"error":"replay_store_unavailable"}')
+    end
+    local ok_call, added, err = pcall(shared_dict.add, shared_dict, "used:" .. ch_nonce, true, challenge_ttl)
+    if not ok_call then
+        log_msg(n, "ERR", "lua_shared_dict add threw error: " .. tostring(added))
+        return send_json(503, '{"ok":false,"error":"replay_store_error"}')
+    end
+    if not added or err ~= nil then
+        if err == "exists" then
             return send_json(403, '{"ok":false,"error":"challenge_replayed"}')
         end
+        log_msg(n, "ERR", "lua_shared_dict add failed: " .. tostring(err))
+        return send_json(503, '{"ok":false,"error":"replay_store_error"}')
     end
 
     -- Mint signed wy_edge_clearance cookie.

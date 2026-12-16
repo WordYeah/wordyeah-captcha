@@ -94,10 +94,10 @@ func TestSiteverifyPrivacyPassEndToEndAndReplay(t *testing.T) {
 		t.Fatalf("expected workspace_mismatch, got %+v", cross)
 	}
 
-	// 2. First legitimate redeem on wy_pk_alpha succeeds.
+	// 2. First legitimate redeem on wy_pk_alpha succeeds and does not falsely echo unverified expected_action.
 	okResp := callVerify("wy_sk_alpha", "wy_pk_alpha", tokens[0])
-	if !okResp.Success || okResp.AuthMethod != "privacy_pass" || okResp.PrincipalType != "human" || okResp.Action != "wp_comment" {
-		t.Fatalf("expected valid privacy_pass redeem, got %+v", okResp)
+	if !okResp.Success || okResp.AuthMethod != "privacy_pass" || okResp.PrincipalType != "human" || okResp.Action != "" {
+		t.Fatalf("expected valid privacy_pass redeem with empty Action, got %+v", okResp)
 	}
 
 	// 3. Replay of token[0] is rejected.
@@ -111,6 +111,21 @@ func TestSiteverifyPrivacyPassEndToEndAndReplay(t *testing.T) {
 	if !ok2.Success {
 		t.Fatalf("expected second token in batch to redeem cleanly, got %+v", ok2)
 	}
+
+	// 4b. Clearing AgentPublicKeys via SetRuntimeState immediately invalidates stale ppVerifier.
+	moreTokens, err := issuer.MintBatch("wy_pk_alpha", 1, 10*time.Minute, now)
+	if err != nil {
+		t.Fatalf("MintBatch more: %v", err)
+	}
+	emptyState := controlplane.NewStaticState(cfg.Sitekeys)
+	emptyState.AgentPublicKeys = nil
+	srv.SetRuntimeState(emptyState)
+	staleResp := callVerify("wy_sk_alpha", "wy_pk_alpha", moreTokens[0])
+	if staleResp.Success || staleResp.Reason != "privacy_pass_unconfigured" {
+		t.Fatalf("expected privacy_pass_unconfigured after clearing keys, got %+v", staleResp)
+	}
+	// Restore key state for remaining checks.
+	srv.SetRuntimeState(st)
 
 	// 5. Well-known agent doc advertises v0.9.0 standards & signature_directory.
 	wkReq := httptest.NewRequest(http.MethodGet, "https://captcha.wenpai.net/.well-known/wordyeah-agent.json", nil)

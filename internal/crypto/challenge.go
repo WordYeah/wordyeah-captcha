@@ -424,6 +424,11 @@ func (s *Service) IssueAltcha(sitekey string, maxNumber int, ttlSec int, now tim
 	}, now.Add(time.Duration(ttlSec)*time.Second).Unix())
 }
 
+// NormalizeProvider normalizes provider aliases to canonical provider names.
+func NormalizeProvider(p string) string {
+	return normalizeProviderV2(p)
+}
+
 func normalizeProviderV2(p string) string {
 	p = strings.ToLower(strings.TrimSpace(p))
 	switch p {
@@ -519,6 +524,8 @@ func (s *Service) issueCap(p IssueParams, expiresAt int64) (*IssuedChallenge, er
 	if diff <= 0 {
 		diff = 4
 	}
+	action := SanitizeAction(p.Action)
+	payloadHash := SanitizePayloadHash(p.PayloadHash)
 
 	sb := getScratch()
 	defer putScratch(sb)
@@ -528,26 +535,41 @@ func (s *Service) issueCap(p IssueParams, expiresAt int64) (*IssuedChallenge, er
 	if _, err := rand.Read(sb.sum[:28]); err != nil {
 		return nil, err
 	}
-	// Layout of arenaBuf: [token(32) | salt(24) | signature(64)] = 120 bytes.
-	var arenaArr [32 + 24 + sha256.Size*2]byte
-	hex.Encode(arenaArr[:32], sb.sum[:16])
-	hex.Encode(arenaArr[32:56], sb.sum[16:28])
+	// Layout of arenaBuf: [token(32) | salt(variable) | signature(64)]
+	hex.Encode(sb.hexOut[:56], sb.sum[:28])
+	arenaBuf := append(sb.decodeBuf[:0], sb.hexOut[:32]...)
+	saltStart := len(arenaBuf)
+	arenaBuf = append(arenaBuf, sb.hexOut[32:56]...)
+	arenaBuf = append(arenaBuf, "?sitekey="...)
+	arenaBuf = appendQueryEscaped(arenaBuf, p.Sitekey)
+	if action != "" {
+		arenaBuf = append(arenaBuf, "&action="...)
+		arenaBuf = appendQueryEscaped(arenaBuf, action)
+	}
+	if payloadHash != "" {
+		arenaBuf = append(arenaBuf, "&ph="...)
+		arenaBuf = appendQueryEscaped(arenaBuf, payloadHash)
+	}
+	saltEnd := len(arenaBuf)
 
-	// Sign message: token:salt:difficulty:expiresAt
-	sb.buf = appendCapSignMessageBytes(sb.buf[:0], arenaArr[:32], arenaArr[32:56], diff, expiresAt)
+	// Sign message: token:salt:difficulty:expiresAt:sitekey
+	sb.buf = appendCapSignMessageBytes(sb.buf[:0], arenaBuf[:saltStart], arenaBuf[saltStart:saltEnd], diff, expiresAt, []byte(p.Sitekey))
 
 	s.signPrimaryInto(sb.sum[:0], sb, h, sb.buf)
-	hex.Encode(arenaArr[56:], sb.sum[:])
+	hex.Encode(sb.hexOut[:], sb.sum[:])
+	arenaBuf = append(arenaBuf, sb.hexOut[:]...)
+	sb.decodeBuf = arenaBuf
 
-	arena := string(arenaArr[:])
-	token := arena[:32]
-	salt := arena[32:56]
-	signature := arena[56:]
+	arena := string(arenaBuf)
+	token := arena[:saltStart]
+	salt := arena[saltStart:saltEnd]
+	signature := arena[saltEnd:]
 
 	return &IssuedChallenge{
 		ChallengeID: token,
 		Provider:    ProviderCap,
 		ExpiresAt:   expiresAt,
+		Action:      action,
 		Challenge: map[string]any{
 			"token":      token,
 			"salt":       salt,
@@ -588,7 +610,7 @@ func (s *Service) VerifyPayload(rawToken any, requestedProvider string, expected
 		case ProviderAltcha:
 			return s.verifyAltchaMap(v, expectedSitekey, now)
 		case ProviderCap:
-			return s.verifyCapMap(v, now)
+			return s.verifyCapMap(v, expectedSitekey, now)
 		case ProviderPowV2:
 			return s.verifyPowV2Map(v, expectedSitekey, now)
 		default:
@@ -608,7 +630,7 @@ func (s *Service) verifyJSONBytes(sb *cryptoScratch, jsonBytes []byte, requested
 		case ProviderAltcha:
 			return s.verifyAltchaParsed(sb, &pt, expectedSitekey, now)
 		case ProviderCap:
-			return s.verifyCapParsed(sb, &pt, now)
+			return s.verifyCapParsed(sb, &pt, expectedSitekey, now)
 		case ProviderPowV2:
 			return s.verifyPowV2Parsed(sb, &pt, expectedSitekey, now)
 		default:
@@ -635,7 +657,7 @@ func (s *Service) verifyJSONFallback(sb *cryptoScratch, jsonBytes []byte, reques
 		if err := json.Unmarshal(jsonBytes, &w); err != nil {
 			return VerifyResult{Valid: false, Reason: "malformed_payload", Provider: ProviderCap}
 		}
-		return s.verifyCapWire(sb, &w, now)
+		return s.verifyCapWire(sb, &w, expectedSitekey, now)
 	case ProviderPowV2:
 		var w powV2VerifyWire
 		if err := json.Unmarshal(jsonBytes, &w); err != nil {
@@ -1367,7 +1389,7 @@ func (s *Service) verifyAltchaParsed(sb *cryptoScratch, pt *parsedToken, expecte
 		res.Reason = "invalid_number"
 		return res
 	}
-	if expectedSitekey != "" && len(meta.sitekey) > 0 && !constantTimeEqualBytesString(meta.sitekey, expectedSitekey) {
+	if expectedSitekey != "" && (len(meta.sitekey) == 0 || !constantTimeEqualBytesString(meta.sitekey, expectedSitekey)) {
 		res.ChallengeID = string(challenge)
 		res.Reason = "invalid_parameters"
 		return res
@@ -1444,7 +1466,7 @@ func (s *Service) verifyAltchaMap(m map[string]any, expectedSitekey string, now 
 	return s.verifyAltchaWire(sb, &w, expectedSitekey, now)
 }
 
-func (s *Service) verifyCapParsed(sb *cryptoScratch, pt *parsedToken, now time.Time) VerifyResult {
+func (s *Service) verifyCapParsed(sb *cryptoScratch, pt *parsedToken, expectedSitekey string, now time.Time) VerifyResult {
 	res := VerifyResult{Provider: ProviderCap}
 
 	token := bytes.TrimSpace(pt.token)
@@ -1464,13 +1486,31 @@ func (s *Service) verifyCapParsed(sb *cryptoScratch, pt *parsedToken, now time.T
 		return res
 	}
 
+	meta, metaErr := parseSaltQueryBytes(salt)
+	var sigSitekey []byte
+	if expectedSitekey != "" {
+		sigSitekey = []byte(expectedSitekey)
+	} else if metaErr == nil {
+		sigSitekey = meta.sitekey
+	}
+
 	h := sha256Pool.Get().(hash.Hash)
 	defer sha256Pool.Put(h)
 
-	sb.buf = appendCapSignMessageBytes(sb.buf[:0], token, salt, int(difficulty), expiresAt)
+	sb.buf = appendCapSignMessageBytes(sb.buf[:0], token, salt, int(difficulty), expiresAt, sigSitekey)
 	if !verifyKeyRingPooledBytes(h, sb, s.keys, sb.buf, signature) {
 		res.ChallengeID = string(token)
 		res.Reason = "invalid_signature"
+		return res
+	}
+	if metaErr != nil {
+		res.ChallengeID = string(token)
+		res.Reason = "invalid_parameters"
+		return res
+	}
+	if expectedSitekey != "" && (len(meta.sitekey) == 0 || !constantTimeEqualBytesString(meta.sitekey, expectedSitekey)) {
+		res.ChallengeID = string(token)
+		res.Reason = "invalid_parameters"
 		return res
 	}
 	if now.Unix() > expiresAt {
@@ -1500,13 +1540,22 @@ func (s *Service) verifyCapParsed(sb *cryptoScratch, pt *parsedToken, now time.T
 	res.Valid = true
 	res.Reason = "verified"
 	res.ChallengeID = string(token)
+	if len(meta.sitekey) > 0 {
+		res.Sitekey = string(meta.sitekey)
+	}
+	if len(meta.action) > 0 {
+		res.Action = string(meta.action)
+	}
+	if len(meta.payloadHash) > 0 {
+		res.PayloadHash = string(meta.payloadHash)
+	}
 	res.ExpiresAt = expiresAt
 	res.SolveMs = pickSolveMs(pt.took, pt.solveMs, pt.elapsedMs)
 	res.ReplayKey = buildReplayKey("cap:", token, signature)
 	return res
 }
 
-func (s *Service) verifyCapWire(sb *cryptoScratch, w *capVerifyWire, now time.Time) VerifyResult {
+func (s *Service) verifyCapWire(sb *cryptoScratch, w *capVerifyWire, expectedSitekey string, now time.Time) VerifyResult {
 	pt := parsedToken{
 		token:      []byte(w.Token),
 		salt:       []byte(w.Salt),
@@ -1518,10 +1567,10 @@ func (s *Service) verifyCapWire(sb *cryptoScratch, w *capVerifyWire, now time.Ti
 		solveMs:    w.SolveMs,
 		elapsedMs:  w.ElapsedMs,
 	}
-	return s.verifyCapParsed(sb, &pt, now)
+	return s.verifyCapParsed(sb, &pt, expectedSitekey, now)
 }
 
-func (s *Service) verifyCapMap(m map[string]any, now time.Time) VerifyResult {
+func (s *Service) verifyCapMap(m map[string]any, expectedSitekey string, now time.Time) VerifyResult {
 	var w capVerifyWire
 	w.Token = getString(m, "token")
 	w.Salt = getString(m, "salt")
@@ -1540,7 +1589,7 @@ func (s *Service) verifyCapMap(m map[string]any, now time.Time) VerifyResult {
 	}
 	sb := getScratch()
 	defer putScratch(sb)
-	return s.verifyCapWire(sb, &w, now)
+	return s.verifyCapWire(sb, &w, expectedSitekey, now)
 }
 
 func buildReplayKey(prefix string, partA, partB []byte) string {
@@ -1737,24 +1786,20 @@ func parseSaltPayloadHashBytes(v []byte) ([]byte, error) {
 	return out, nil
 }
 
-func appendCapSignMessage(dst []byte, token, salt string, difficulty int, expiresAt int64) []byte {
-	dst = append(dst, token...)
-	dst = append(dst, ':')
-	dst = append(dst, salt...)
-	dst = append(dst, ':')
-	dst = strconv.AppendInt(dst, int64(difficulty), 10)
-	dst = append(dst, ':')
-	return strconv.AppendInt(dst, expiresAt, 10)
+func appendCapSignMessage(dst []byte, token, salt string, difficulty int, expiresAt int64, sitekey string) []byte {
+	return appendCapSignMessageBytes(dst, []byte(token), []byte(salt), difficulty, expiresAt, []byte(sitekey))
 }
 
-func appendCapSignMessageBytes(dst, token, salt []byte, difficulty int, expiresAt int64) []byte {
+func appendCapSignMessageBytes(dst, token, salt []byte, difficulty int, expiresAt int64, sitekey []byte) []byte {
 	dst = append(dst, token...)
 	dst = append(dst, ':')
 	dst = append(dst, salt...)
 	dst = append(dst, ':')
 	dst = strconv.AppendInt(dst, int64(difficulty), 10)
 	dst = append(dst, ':')
-	return strconv.AppendInt(dst, expiresAt, 10)
+	dst = strconv.AppendInt(dst, expiresAt, 10)
+	dst = append(dst, ':')
+	return append(dst, sitekey...)
 }
 
 func randomInt64(sb *cryptoScratch, maxInclusive int64) (int64, error) {

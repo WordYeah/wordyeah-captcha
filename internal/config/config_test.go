@@ -138,6 +138,23 @@ func TestExtractClientIPTrustedProxies(t *testing.T) {
 	if got := cfg.ExtractClientIP(reqXRI); got != netip.MustParseAddr("2001:db8::42") {
 		t.Fatalf("trusted peer did not use X-Real-IP: got %v", got)
 	}
+
+	// Spoofed leftmost X-Forwarded-For must NOT override the rightmost untrusted client hop.
+	reqSpoofedLeft, _ := http.NewRequest(http.MethodPost, "/v1/public/challenge/issue", nil)
+	reqSpoofedLeft.RemoteAddr = "127.0.0.1:44321"
+	reqSpoofedLeft.Header.Set("X-Forwarded-For", "203.0.113.5, 198.51.100.77, 10.1.2.3")
+	if got := cfg.ExtractClientIP(reqSpoofedLeft); got != netip.MustParseAddr("198.51.100.77") {
+		t.Fatalf("spoofed leftmost XFF bypassed right-to-left walk: got %v, want 198.51.100.77", got)
+	}
+
+	// Multiple X-Forwarded-For headers walked right-to-left.
+	reqMultiXFF, _ := http.NewRequest(http.MethodPost, "/v1/public/challenge/issue", nil)
+	reqMultiXFF.RemoteAddr = "127.0.0.1:44321"
+	reqMultiXFF.Header.Add("X-Forwarded-For", "203.0.113.5")
+	reqMultiXFF.Header.Add("X-Forwarded-For", "198.51.100.88, 10.2.3.4")
+	if got := cfg.ExtractClientIP(reqMultiXFF); got != netip.MustParseAddr("198.51.100.88") {
+		t.Fatalf("multi-header XFF expected 198.51.100.88, got %v", got)
+	}
 }
 
 func TestParseYAMLMultipleSitekeysAfterAllowedOrigins(t *testing.T) {

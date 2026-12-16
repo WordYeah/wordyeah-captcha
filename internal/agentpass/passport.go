@@ -3,8 +3,11 @@ package agentpass
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -62,6 +65,9 @@ type VerifyResult struct {
 	JTI           string
 	AuthMethod    string // "agent_passport_v1" or "rfc9421_ed25519"
 	Reason        string // "verified", "invalid_format", "unknown_key", "invalid_signature", "expired", "revoked", "sitekey_not_allowed", "agent_rate_limited"
+	Action        string // Non-empty only when the token explicitly bound and verified this action
+	ReplayKey     string // Non-empty for RFC 9421 requests so replay stores can consume single-use signatures
+	ExpiresAt     int64  // Unix seconds expiration for replay store TTL calculation
 }
 
 type trustedKey struct {
@@ -237,12 +243,17 @@ func (v *Verifier) VerifyPassportWithAction(token, sitekey, expectedAction strin
 		res.Reason = "sitekey_not_allowed"
 		return res
 	}
+	if claimsUsesWildcardOnly(claims.AllowedSitekeys, sitekey) && !sitekeyExplicitlyAllowsWildcard(tk.entry.AllowedSitekeys) {
+		res.Reason = "sitekey_not_allowed"
+		return res
+	}
 	if len(tk.entry.AllowedSitekeys) > 0 && !sitekeyAllowed(tk.entry.AllowedSitekeys, sitekey) {
 		res.Reason = "sitekey_not_allowed"
 		return res
 	}
 
-	if !actionAllowed(claims.AllowedActions, expectedAction) {
+	actionOK, boundAction := matchAllowedAction(claims.AllowedActions, expectedAction)
+	if !actionOK {
 		res.Reason = "agent_action_not_allowed"
 		return res
 	}
@@ -259,6 +270,8 @@ func (v *Verifier) VerifyPassportWithAction(token, sitekey, expectedAction strin
 	res.Valid = true
 	res.PrincipalType = PrincipalVerifiedAgent
 	res.Reason = "verified"
+	res.Action = boundAction
+	res.ExpiresAt = claims.ExpiresAt
 	return res
 }
 
@@ -272,10 +285,12 @@ type parsedSigInput struct {
 	hasExpires bool
 	keyID      string
 	alg        string
+	nonce      string
 }
 
 // SignRFC9421Request signs an HTTP request with Ed25519 using IETF RFC 9421 headers
-// covering ("@authority" "@method" "@path").
+// covering ("@authority" "@method" "@path") plus "signature-agent" when present,
+// along with a per-request random nonce for replay protection.
 func SignRFC9421Request(r *http.Request, keyID string, priv ed25519.PrivateKey, created, expires time.Time) error {
 	if r == nil {
 		return errors.New("request is required")
@@ -292,8 +307,20 @@ func SignRFC9421Request(r *http.Request, keyID string, priv ed25519.PrivateKey, 
 	}
 
 	components := []string{"@authority", "@method", "@path"}
+	hasSigAgent := strings.TrimSpace(r.Header.Get(HeaderSignatureAgent)) != ""
+	if hasSigAgent {
+		components = append(components, "signature-agent")
+	}
+	var nonceBuf [8]byte
+	_, _ = rand.Read(nonceBuf[:])
+	nonceHex := hex.EncodeToString(nonceBuf[:])
+
 	var sb strings.Builder
-	sb.WriteString(`("@authority" "@method" "@path")`)
+	if hasSigAgent {
+		sb.WriteString(`("@authority" "@method" "@path" "signature-agent")`)
+	} else {
+		sb.WriteString(`("@authority" "@method" "@path")`)
+	}
 	sb.WriteString(";created=")
 	sb.WriteString(strconv.FormatInt(created.Unix(), 10))
 	if !expires.IsZero() {
@@ -302,7 +329,9 @@ func SignRFC9421Request(r *http.Request, keyID string, priv ed25519.PrivateKey, 
 	}
 	sb.WriteString(`;keyid="`)
 	sb.WriteString(escapeQuotedString(keyID))
-	sb.WriteString(`";alg="ed25519"`)
+	sb.WriteString(`";alg="ed25519";nonce="`)
+	sb.WriteString(nonceHex)
+	sb.WriteByte('"')
 	sigParams := sb.String()
 
 	base, err := buildRFC9421SignatureBase(r, components, sigParams)
@@ -370,6 +399,11 @@ func (v *Verifier) VerifyRFC9421Request(r *http.Request, sitekey string, now tim
 		res.Reason = "invalid_format"
 		return res
 	}
+	requireSigAgent := strings.TrimSpace(r.Header.Get(HeaderSignatureAgent)) != ""
+	if !hasMandatoryRFC9421Components(matched.components, requireSigAgent) {
+		res.Reason = "invalid_format"
+		return res
+	}
 
 	res.KeyID = matched.keyID
 	tk, ok := v.keys[matched.keyID]
@@ -394,18 +428,20 @@ func (v *Verifier) VerifyRFC9421Request(r *http.Request, sitekey string, now tim
 	}
 
 	nowUnix := now.Unix()
-	if matched.created > nowUnix+maxClockSkewSeconds {
+	if matched.created > nowUnix+maxClockSkewSeconds || nowUnix-matched.created > defaultRFC9421WindowSec {
 		res.Reason = "expired"
 		return res
 	}
+	effectiveExpires := matched.created + defaultRFC9421WindowSec
 	if matched.hasExpires {
-		if matched.expires <= nowUnix {
+		if matched.expires <= nowUnix ||
+			matched.expires <= matched.created ||
+			matched.expires-matched.created > defaultRFC9421WindowSec ||
+			matched.expires > nowUnix+defaultRFC9421WindowSec {
 			res.Reason = "expired"
 			return res
 		}
-	} else if nowUnix-matched.created > defaultRFC9421WindowSec {
-		res.Reason = "expired"
-		return res
+		effectiveExpires = matched.expires
 	}
 
 	if !sitekeyAllowed(tk.entry.AllowedSitekeys, sitekey) {
@@ -421,6 +457,13 @@ func (v *Verifier) VerifyRFC9421Request(r *http.Request, sitekey string, now tim
 	res.Valid = true
 	res.PrincipalType = PrincipalVerifiedAgent
 	res.Reason = "verified"
+	res.ExpiresAt = effectiveExpires
+	if matched.nonce != "" {
+		res.ReplayKey = "rfc9421:" + matched.keyID + ":" + matched.nonce
+	} else {
+		sigSum := sha256.Sum256(sigBytes)
+		res.ReplayKey = "rfc9421:" + matched.keyID + ":" + hex.EncodeToString(sigSum[:])
+	}
 	return res
 }
 
@@ -628,23 +671,88 @@ func sitekeyAllowed(allowed []string, sitekey string) bool {
 	return false
 }
 
-func actionAllowed(allowed []string, expectedAction string) bool {
-	expected := strings.TrimSpace(expectedAction)
-	if expected == "" || len(allowed) == 0 {
-		return true
+func sitekeyExplicitlyAllowsWildcard(allowed []string) bool {
+	for _, entry := range allowed {
+		if strings.TrimSpace(entry) == "*" {
+			return true
+		}
 	}
-	target := []byte(expected)
-	matched := false
+	return false
+}
+
+func claimsUsesWildcardOnly(allowed []string, sitekey string) bool {
+	target := []byte(strings.TrimSpace(sitekey))
+	hasWildcard := false
 	for _, entry := range allowed {
 		cand := strings.TrimSpace(entry)
 		if cand == "*" {
-			return true
+			hasWildcard = true
+			continue
 		}
-		if subtle.ConstantTimeCompare([]byte(cand), target) == 1 {
-			matched = true
+		if len(target) > 0 && subtle.ConstantTimeCompare([]byte(cand), target) == 1 {
+			return false
 		}
 	}
-	return matched
+	return hasWildcard
+}
+
+func hasMandatoryRFC9421Components(components []string, requireSigAgent bool) bool {
+	var hasAuth, hasMethod, hasPath, hasSigAgent bool
+	seen := make(map[string]struct{}, len(components))
+	for _, raw := range components {
+		c := strings.ToLower(strings.TrimSpace(raw))
+		if c == "" {
+			return false
+		}
+		if _, dup := seen[c]; dup {
+			return false
+		}
+		seen[c] = struct{}{}
+		switch c {
+		case "@authority":
+			hasAuth = true
+		case "@method":
+			hasMethod = true
+		case "@path":
+			hasPath = true
+		case "signature-agent":
+			hasSigAgent = true
+		}
+	}
+	if !hasAuth || !hasMethod || !hasPath {
+		return false
+	}
+	if requireSigAgent && !hasSigAgent {
+		return false
+	}
+	return true
+}
+
+func matchAllowedAction(allowed []string, expectedAction string) (bool, string) {
+	expected := strings.TrimSpace(expectedAction)
+	if expected == "" || len(allowed) == 0 {
+		return true, ""
+	}
+	target := []byte(expected)
+	exactMatched := false
+	wildcardMatched := false
+	for _, entry := range allowed {
+		cand := strings.TrimSpace(entry)
+		if cand == "*" {
+			wildcardMatched = true
+			continue
+		}
+		if subtle.ConstantTimeCompare([]byte(cand), target) == 1 {
+			exactMatched = true
+		}
+	}
+	if exactMatched {
+		return true, expected
+	}
+	if wildcardMatched {
+		return true, ""
+	}
+	return false, ""
 }
 
 func decodeEd25519PublicKey(raw string) (ed25519.PublicKey, error) {
@@ -866,6 +974,15 @@ func parseSigParams(raw string, out *parsedSigInput) error {
 				return errors.New("invalid alg string")
 			}
 			out.alg = s
+		case "nonce":
+			if !strings.HasPrefix(v, `"`) {
+				return errors.New("nonce must be a quoted string")
+			}
+			s, nextIdx, err := parseQuotedString(v, 0)
+			if err != nil || nextIdx != len(v) {
+				return errors.New("invalid nonce string")
+			}
+			out.nonce = s
 		}
 	}
 	return nil

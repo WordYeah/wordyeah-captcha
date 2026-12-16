@@ -148,9 +148,7 @@ func (s *Server) SetRuntimeState(st *controlplane.RuntimeState) {
 		return
 	}
 	s.runtime.Store(st)
-	if v := buildPrivacyPassVerifier(st.AgentPublicKeys); v != nil {
-		s.ppVerifier.Store(v)
-	}
+	s.ppVerifier.Store(buildPrivacyPassVerifier(st.AgentPublicKeys))
 }
 
 // RuntimeState returns the currently active immutable RuntimeState.
@@ -634,7 +632,14 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 
 	provider := sk.Provider
 	if reqProv := strings.TrimSpace(req.Provider); reqProv != "" {
-		provider = strings.ToLower(reqProv)
+		if wycrypto.NormalizeProvider(reqProv) != wycrypto.NormalizeProvider(sk.Provider) {
+			if wantsProblemJSON(r) {
+				writeRequestProblemError(w, r, http.StatusBadRequest, "provider_not_allowed", sk.Sitekey)
+				return
+			}
+			writeJSONError(w, http.StatusBadRequest, "provider_not_allowed")
+			return
+		}
 	}
 
 	apDec := s.autoPilot.Evaluate(sk.Sitekey, decision.Difficulty, decision.MaxNumber, provider, sk.AutoPilotEnabled, now)
@@ -729,10 +734,7 @@ func (s *Server) handleDegrade(w http.ResponseWriter, r *http.Request) {
 	}
 	applyCORSHeaders(w, r, sk)
 
-	provider := strings.ToLower(strings.TrimSpace(req.Provider))
-	if provider == "" {
-		provider = sk.Provider
-	}
+	provider := sk.Provider
 	scene := strings.TrimSpace(req.Scene)
 	if scene == "" {
 		scene = "public_challenge"

@@ -169,14 +169,17 @@ func (s *Server) guardCrossSiteVerify(w http.ResponseWriter, req *verifyRequest,
 
 	skInSalt, challengeID := extractTokenHeaderSitekeyAndID(hdr)
 	mismatch := false
-	if skInSalt != "" && subtle.ConstantTimeCompare([]byte(skInSalt), []byte(sk.Sitekey)) != 1 {
-		mismatch = true
-	}
-	if !mismatch && challengeID != "" {
+	if skInSalt != "" {
+		if subtle.ConstantTimeCompare([]byte(skInSalt), []byte(sk.Sitekey)) != 1 {
+			mismatch = true
+		}
+	} else if challengeID != "" {
 		if issuedSK, found := s.lookupIssuedSitekey(challengeID, now); found {
 			if subtle.ConstantTimeCompare([]byte(issuedSK), []byte(sk.Sitekey)) != 1 {
 				mismatch = true
 			}
+		} else {
+			mismatch = true
 		}
 	}
 

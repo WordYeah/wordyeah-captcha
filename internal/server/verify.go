@@ -68,6 +68,7 @@ var agentReasonToErrorCodes = map[string][]string{
 	"agent_rate_limited":       errAgentRateLimited,
 	"untrusted_directory":      errAgentDirectoryUntrusted,
 	"directory_fetch_failed":   errAgentDirectoryUnavailable,
+	"replayed":                 errTimeoutOrDuplicate,
 }
 
 type verifyTokenField struct {
@@ -306,12 +307,7 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	requestedProvider := strings.TrimSpace(req.Provider)
-	if requestedProvider == "" {
-		requestedProvider = sk.Provider
-	}
-
-	res := s.challenge.VerifyPayload(rawToken, requestedProvider, sk.Sitekey, now)
+	res := s.challenge.VerifyPayload(rawToken, sk.Provider, sk.Sitekey, now)
 	if !res.Valid {
 		s.metrics.IncRejected()
 		s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
@@ -579,6 +575,47 @@ func (s *Server) handleVerifyAgent(w http.ResponseWriter, r *http.Request, sk co
 	}
 
 	if ares.Valid {
+		if ares.ReplayKey != "" && s.store != nil {
+			ttl := time.Duration(300) * time.Second
+			if ares.ExpiresAt > 0 {
+				if rem := time.Unix(ares.ExpiresAt, 0).UTC().Sub(now); rem > 0 {
+					ttl = rem
+				}
+			}
+			if ttl < 60*time.Second {
+				ttl = 60 * time.Second
+			}
+			if ttl > 600*time.Second {
+				ttl = 600 * time.Second
+			}
+			consumed, err := s.store.Consume(r.Context(), ares.ReplayKey, ttl)
+			if err != nil {
+				s.metrics.IncRejected()
+				s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
+				if rec := s.getUsage(); rec != nil {
+					rec.RecordRejected(sk.Sitekey, now)
+				}
+				resp := buildVerifyResponse(false, "internal_store_error", ares.JTI, ares.AuthMethod, sk.PrimaryHostname, now, errInternalError)
+				resp.PrincipalType = "unknown_bot"
+				resp.AgentID = ares.AgentID
+				resp.AuthMethod = ares.AuthMethod
+				writeJSON(w, http.StatusOK, resp)
+				return
+			}
+			if !consumed {
+				s.metrics.IncRejected()
+				s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
+				if rec := s.getUsage(); rec != nil {
+					rec.RecordRejected(sk.Sitekey, now)
+				}
+				resp := buildVerifyResponse(false, "replayed", ares.JTI, ares.AuthMethod, sk.PrimaryHostname, now, errTimeoutOrDuplicate)
+				resp.PrincipalType = "unknown_bot"
+				resp.AgentID = ares.AgentID
+				resp.AuthMethod = ares.AuthMethod
+				writeJSON(w, http.StatusOK, resp)
+				return
+			}
+		}
 		s.metrics.IncAgentVerified()
 		s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeAgentVerified, 0, now)
 		if rec := s.getUsage(); rec != nil {
@@ -588,7 +625,7 @@ func (s *Server) handleVerifyAgent(w http.ResponseWriter, r *http.Request, sk co
 			}
 		}
 		resp := buildVerifyResponse(true, "verified", ares.JTI, ares.AuthMethod, sk.PrimaryHostname, now, nil)
-		resp.Action = expectedAction
+		resp.Action = ares.Action
 		resp.PrincipalType = agentpass.PrincipalVerifiedAgent
 		resp.AgentID = ares.AgentID
 		resp.AuthMethod = ares.AuthMethod

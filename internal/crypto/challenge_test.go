@@ -241,6 +241,61 @@ func TestCapIssueVerifyAndKeyRotation(t *testing.T) {
 	if otherRes.Valid || otherRes.Reason != "invalid_signature" {
 		t.Fatalf("expected invalid_signature, got %+v", otherRes)
 	}
+
+	// Cross-sitekey replay of cap-sha256-v1 token must fail cryptographically.
+	crossSK := rotatedSvc.VerifyPayload(tok, ProviderCap, "sk_other", now.Add(30*time.Second))
+	if crossSK.Valid {
+		t.Fatalf("expected cross-sitekey cap token to fail, got %+v", crossSK)
+	}
+
+	// Cap action & payload_hash binding end-to-end.
+	ph := sha256Hex("cap-payload")
+	boundCap, err := oldSvc.Issue(IssueParams{
+		Provider:    ProviderCap,
+		Sitekey:     "sk_cap",
+		Difficulty:  2,
+		TTLSeconds:  120,
+		Now:         now,
+		Action:      "login:submit",
+		PayloadHash: ph,
+	})
+	if err != nil {
+		t.Fatalf("Issue bound cap: %v", err)
+	}
+	boundTok := solveCapForTest(t, boundCap.Challenge)
+	boundRes := oldSvc.VerifyPayload(boundTok, ProviderCap, "sk_cap", now.Add(5*time.Second))
+	if !boundRes.Valid || boundRes.Sitekey != "sk_cap" || boundRes.Action != "login:submit" || boundRes.PayloadHash != ph {
+		t.Fatalf("expected bound cap verify with sitekey/action/ph, got %+v", boundRes)
+	}
+}
+
+func TestAltchaMissingSitekeyRejectedWhenExpected(t *testing.T) {
+	kr, err := NewKeyRing("altcha-legacy-secret", nil)
+	if err != nil {
+		t.Fatalf("NewKeyRing: %v", err)
+	}
+	svc := NewService(kr)
+	now := time.Unix(1800000000, 0).UTC()
+
+	// Construct a validly signed legacy ALTCHA salt that omits sitekey=.
+	salt := "00112233445566778899aabb?expires=" + strconv.FormatInt(now.Add(60*time.Second).Unix(), 10) + "&maxnumber=500"
+	const sol = 7
+	challenge := sha256Hex(salt + strconv.Itoa(sol))
+	sig := hmacHex(kr.primary, challenge)
+
+	raw, _ := json.Marshal(map[string]any{
+		"algorithm": "SHA-256",
+		"challenge": challenge,
+		"number":    sol,
+		"salt":      salt,
+		"signature": sig,
+	})
+	tok := base64.StdEncoding.EncodeToString(raw)
+
+	res := svc.VerifyPayload(tok, ProviderAltcha, "sk_target", now.Add(5*time.Second))
+	if res.Valid || res.Reason != "invalid_parameters" {
+		t.Fatalf("expected legacy ALTCHA missing sitekey to fail with invalid_parameters, got %+v", res)
+	}
 }
 
 func TestPowV2IssueVerifySecurityAndRotation(t *testing.T) {

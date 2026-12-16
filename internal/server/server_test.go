@@ -2237,7 +2237,7 @@ func TestFederatedRFC9421DirectoryVerification(t *testing.T) {
 		}
 		if !resp.Success || resp.PrincipalType != agentpass.PrincipalVerifiedAgent ||
 			resp.AuthMethod != agentpass.AuthMethodRFC9421Federated ||
-			resp.AgentID != strings.ToLower(dirSrv.URL) || resp.Action != "crawl:read" {
+			resp.AgentID != strings.ToLower(dirSrv.URL) || resp.Action != "" {
 			t.Fatalf("unexpected federated verify response (no local verifier): %+v", resp)
 		}
 		if dirHits.Load() != 1 {
@@ -2283,7 +2283,7 @@ func TestFederatedRFC9421DirectoryVerification(t *testing.T) {
 		}
 		if !resp.Success || resp.PrincipalType != agentpass.PrincipalVerifiedAgent ||
 			resp.AuthMethod != agentpass.AuthMethodRFC9421Federated ||
-			resp.AgentID != strings.ToLower(dirSrv.URL) || resp.Action != "feed:index" {
+			resp.AgentID != strings.ToLower(dirSrv.URL) || resp.Action != "" {
 			t.Fatalf("unexpected fallback federated verify response: %+v", resp)
 		}
 		if dirHits.Load() != 1 {

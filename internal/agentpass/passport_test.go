@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -278,6 +279,67 @@ func TestVerifyRFC9421SignVerifyAndTampering(t *testing.T) {
 	if r := v.VerifyRFC9421Request(wrongSKReq, "wy_pk_other", now); r.Valid || r.Reason != "sitekey_not_allowed" {
 		t.Fatalf("wrong sitekey expected sitekey_not_allowed, got %+v", r)
 	}
+
+	// 8. Missing mandatory components (e.g. only @method signed) rejected with invalid_format.
+	weakReq := httptest.NewRequest(http.MethodPost, "https://captcha.wenpai.net/v1/siteverify", nil)
+	weakReq.Host = "captcha.wenpai.net"
+	weakParams := `("@method");created=` + strconv.FormatInt(now.Unix(), 10) + `;expires=` + strconv.FormatInt(now.Add(time.Minute).Unix(), 10) + `;keyid="wy_ak_rfc";alg="ed25519"`
+	weakBase, err := buildRFC9421SignatureBase(weakReq, []string{"@method"}, weakParams)
+	if err != nil {
+		t.Fatalf("buildRFC9421SignatureBase weak: %v", err)
+	}
+	weakSig := ed25519.Sign(priv, weakBase)
+	weakReq.Header.Set("Signature-Input", "sig1="+weakParams)
+	weakReq.Header.Set("Signature", "sig1=:"+base64.StdEncoding.EncodeToString(weakSig)+":")
+	if r := v.VerifyRFC9421Request(weakReq, "wy_pk_shop", now); r.Valid || r.Reason != "invalid_format" {
+		t.Fatalf("missing mandatory components expected invalid_format, got %+v", r)
+	}
+
+	// 9. Signature-Agent present but not covered by signature rejected with invalid_format.
+	uncoveredAgentReq := makeSignedReq(now, now.Add(time.Minute))
+	uncoveredAgentReq.Header.Set(HeaderSignatureAgent, `"https://agent.example.com"`)
+	if r := v.VerifyRFC9421Request(uncoveredAgentReq, "wy_pk_shop", now); r.Valid || r.Reason != "invalid_format" {
+		t.Fatalf("uncovered Signature-Agent expected invalid_format, got %+v", r)
+	}
+
+	// 10. Excessive expiry window (expires - created > 300s or expires > now + 300s) rejected with expired.
+	longWindowReq := makeSignedReq(now, now.Add(301*time.Second))
+	if r := v.VerifyRFC9421Request(longWindowReq, "wy_pk_shop", now); r.Valid || r.Reason != "expired" {
+		t.Fatalf("expires > now+300s expected expired, got %+v", r)
+	}
+	wideSpanReq := makeSignedReq(now.Add(-200*time.Second), now.Add(200*time.Second))
+	if r := v.VerifyRFC9421Request(wideSpanReq, "wy_pk_shop", now); r.Valid || r.Reason != "expired" {
+		t.Fatalf("expires-created > 300s expected expired, got %+v", r)
+	}
+
+	// 11. ReplayKey is populated for valid RFC 9421 request.
+	if res.ReplayKey == "" {
+		t.Fatalf("expected non-empty ReplayKey on valid RFC 9421 result")
+	}
+
+	// 12. Wildcard "*" claim rejected when public key entry does not explicitly allow "*".
+	vNoWild := NewVerifier([]PublicKeyEntry{
+		{
+			KeyID:     "wy_ak_empty_allow",
+			PublicKey: pubB64,
+			AgentID:   "agent_empty",
+		},
+	}, nil)
+	wildTok, err := SignPassport(priv, PassportClaims{
+		Version:         1,
+		KeyID:           "wy_ak_empty_allow",
+		JTI:             "jti_nowild",
+		AgentID:         "agent_empty",
+		AllowedSitekeys: []string{"*"},
+		IssuedAt:        now.Unix(),
+		ExpiresAt:       now.Add(5 * time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("SignPassport nowild: %v", err)
+	}
+	if r := vNoWild.VerifyPassport(wildTok, "wy_pk_shop", now); r.Valid || r.Reason != "sitekey_not_allowed" {
+		t.Fatalf("wildcard claim without wildcard-authorized key expected sitekey_not_allowed, got %+v", r)
+	}
 }
 
 func TestBuildWellKnownAgentDoc(t *testing.T) {
@@ -487,7 +549,7 @@ func BenchmarkVerifyRFC9421(b *testing.B) {
 	}, nil)
 	req := httptest.NewRequest(http.MethodPost, "https://captcha.wenpai.net/v1/public/challenge/issue", nil)
 	req.Host = "captcha.wenpai.net"
-	if err := SignRFC9421Request(req, "wy_ak_bench_rfc", priv, now, now.Add(time.Hour)); err != nil {
+	if err := SignRFC9421Request(req, "wy_ak_bench_rfc", priv, now, now.Add(2*time.Minute)); err != nil {
 		b.Fatalf("SignRFC9421Request: %v", err)
 	}
 
