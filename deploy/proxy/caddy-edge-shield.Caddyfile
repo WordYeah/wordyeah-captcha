@@ -1,0 +1,37 @@
+# WordYeah Go-Native Risk-Driven Edge Shield for Caddy 2 (zero OpenResty / zero extra daemon)
+# Protects HTML routes while passing static assets, verified search bots, and RFC 9421 AI Agents.
+
+example.com {
+    handle /_wy_edge/pass {
+        reverse_proxy 127.0.0.1:16091 {
+            rewrite /v1/edge/pass
+            header_up X-Original-Host {host}
+            header_up X-Forwarded-Proto https
+        }
+    }
+
+    handle /_wy_trap/archive-index {
+        reverse_proxy 127.0.0.1:16091 {
+            rewrite /v1/edge/honeypot
+        }
+    }
+
+    handle {
+        forward_auth 127.0.0.1:16091 {
+            uri /v1/edge/check?allow_bots=1&allow_agent_pass=1&threshold=35&difficulty=4
+            header_up X-Original-URI {uri}
+            header_up X-Original-Host {host}
+            header_up X-Original-Method {method}
+            header_up X-SSL-Protocol {tls_protocol}
+            @unauth status 401
+            handle_response @unauth {
+                reverse_proxy 127.0.0.1:16091 {
+                    rewrite /v1/edge/challenge?pass_endpoint=/_wy_edge/pass&difficulty=4
+                    header_up X-Original-Host {host}
+                    header_up X-SSL-Protocol {tls_protocol}
+                }
+            }
+        }
+        reverse_proxy 127.0.0.1:8080
+    }
+}

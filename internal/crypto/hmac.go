@@ -90,3 +90,22 @@ func verifyRawHMAC(key []byte, message string, expected []byte) bool {
 func ConstantTimeEqual(a, b string) bool {
 	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
+
+// DeriveKeys derives domain-separated 32-byte subkeys from primary and previous keyring secrets.
+func (k *KeyRing) DeriveKeys(domain string) [][]byte {
+	out := make([][]byte, 0, 1+len(k.previous))
+	derive := func(raw []byte) []byte {
+		mac := hmac.New(sha256.New, raw)
+		mac.Write([]byte(domain))
+		return mac.Sum(nil)
+	}
+	if len(k.primary) > 0 {
+		out = append(out, derive(k.primary))
+	}
+	for _, prev := range k.previous {
+		if len(prev) > 0 {
+			out = append(out, derive(prev))
+		}
+	}
+	return out
+}
