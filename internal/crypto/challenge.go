@@ -336,12 +336,16 @@ type saltMeta struct {
 // Service issues and verifies ALTCHA, Cap.js, and PoW v2 challenges.
 type Service struct {
 	keys     *KeyRing
+	edgeKeys [][]byte
 	hmacPool sync.Pool
 }
 
 // NewService constructs a challenge Service backed by KeyRing.
 func NewService(keys *KeyRing) *Service {
 	s := &Service{keys: keys}
+	if keys != nil {
+		s.edgeKeys = keys.DeriveKeys("wordyeah-edge-shield-v1")
+	}
 	if keys != nil && len(keys.primary) > 0 {
 		secret := keys.primary
 		s.hmacPool = sync.Pool{
@@ -351,6 +355,14 @@ func NewService(keys *KeyRing) *Service {
 		}
 	}
 	return s
+}
+
+// EdgeKeys returns pre-derived domain-separated signing/verification keys for the edge shield.
+func (s *Service) EdgeKeys() [][]byte {
+	if s == nil {
+		return nil
+	}
+	return s.edgeKeys
 }
 
 func (s *Service) signPrimaryInto(dst []byte, sb *cryptoScratch, h hash.Hash, msg []byte) {

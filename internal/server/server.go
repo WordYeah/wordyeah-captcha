@@ -279,6 +279,12 @@ func (s *Server) registerRoutes() {
 
 	// Authenticated internal content-safety subnet feedback loop
 	s.mux.HandleFunc("/internal/v1/risk/feedback", s.handleRiskFeedback)
+
+	// Go-native risk-driven Edge Shield (standard Nginx auth_request / Caddy forward_auth)
+	s.mux.HandleFunc("/v1/edge/check", s.handleEdgeCheck)
+	s.mux.HandleFunc("/v1/edge/challenge", s.handleEdgeChallenge)
+	s.mux.HandleFunc("/v1/edge/pass", s.handleEdgePass)
+	s.mux.HandleFunc("/v1/edge/honeypot", s.handleEdgeHoneypot)
 }
 
 type riskFeedbackRequest struct {
