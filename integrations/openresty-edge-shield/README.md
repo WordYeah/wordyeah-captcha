@@ -9,9 +9,12 @@ Production-ready OpenResty Lua shield designed for `sy1-dual` OpenResty gateways
 
 | File | Purpose |
 | :--- | :--- |
-| `wordyeah_edge_shield.lua` | Core Lua module compatible with OpenResty LuaJIT 2.1 (Lua 5.1) and standard Lua 5.1-5.4. Auto-selects `resty.openssl`, `resty.sha256`, or pure-Lua SHA-256/HMAC-SHA256. |
+| `wordyeah_edge_shield.lua` | Core Lua module (`v0.2.0`) compatible with OpenResty LuaJIT 2.1 (Lua 5.1) and standard Lua 5.1-5.4. Auto-selects `resty.openssl`, `resty.sha256`, or pure-Lua SHA-256/HMAC-SHA256, and supports `risk_driven = true` dynamic-difficulty PoW escalation. |
+| `wordyeah_ja4.lua` | Pure-Lua open-source core JA4 & JA4H fingerprinter (`ssl_client_hello_by_lua_block` on OpenResty >= 1.29.2.1; zero C patches, zero commercial JA4+ databases). |
+| `wordyeah_bot_verify.lua` | Verified search-bot CIDR & optional cached rDNS validator (`Googlebot`, `Bingbot`, `Applebot`, `Baiduspider`, `DuckDuckBot`, `YandexBot`, `Sogou`) with `+50` spoofing penalty. |
+| `wordyeah_honeypot.lua` | Static invisible `nofollow` honeypot trap returning clean `404`/`410` and asynchronously firing HMAC-signed `/24` or `/64` subnet feedback to `POST /internal/v1/risk/feedback`. |
 | `nginx-snippet.conf` | Copy-paste ready OpenResty `http {}` and `server {}` configuration with `lua_shared_dict`, `access_by_lua_block`, `/_challenge/edge-pass`, and same-origin `/_challenge/*` proxy. |
-| `test_edge_shield.lua` | Standalone unit and end-to-end PoW test harness runnable via `lua` or `luajit` without OpenResty installed. |
+| `test_edge_shield.lua` / `test_edge_shield_v2.lua` | Standalone unit and end-to-end test suites (121 checks) runnable via `lua` or `luajit` without OpenResty installed. |
 
 ## Quick Deployment (OpenResty / CyberCDN Edge)
 
@@ -60,7 +63,9 @@ Production-ready OpenResty Lua shield designed for `sy1-dual` OpenResty gateways
 | `challenge_ttl` | `120` | Signed PoW challenge token lifetime in seconds. |
 | `bind_host` | `true` | Binds clearance and challenge signatures to the lowercase `Host` header. |
 | `whitelist_cidrs` | `{}` | IPv4 CIDR ranges or exact IPs that bypass the PoW gate. |
-| `allow_search_bots` | `false` | Optional search engine UA bypass (pair with rDNS or ASN verification when strict bot control is needed). |
+| `allow_search_bots` | `false` | Optional verified search-engine bypass (enforces official CIDR ranges / optional cached rDNS via `wordyeah_bot_verify.lua` and adds `+50` penalty on spoofed bot UAs). |
+| `risk_driven` | `false` | When `true`, passes low-risk human browsers (`score < challenge_threshold`, default `35`) with zero friction and escalates only suspicious traffic to dynamic-difficulty PoW (`base`, `+1`, `+2`, bound inside the signed challenge token). |
+| `challenge_threshold` | `35` | Minimum L1.5 risk score required to trigger Edge PoW when `risk_driven = true` and `under_attack = false`. |
 | `bypass_extensions` | built-in static assets | Table of lowercase extensions (`.css`, `.js`, `.png`, `.webp`, `.woff2`, and others) that bypass the gate. |
 | `bypass_prefixes` | `/.well-known/`, `/_challenge/`, `/health*`, `/ping` | URI prefixes that always bypass the gate. |
 
@@ -76,6 +81,8 @@ Production-ready OpenResty Lua shield designed for `sy1-dual` OpenResty gateways
 
 ```bash
 lua integrations/openresty-edge-shield/test_edge_shield.lua
+lua integrations/openresty-edge-shield/test_edge_shield_v2.lua
 # or with LuaJIT:
 luajit integrations/openresty-edge-shield/test_edge_shield.lua
+luajit integrations/openresty-edge-shield/test_edge_shield_v2.lua
 ```

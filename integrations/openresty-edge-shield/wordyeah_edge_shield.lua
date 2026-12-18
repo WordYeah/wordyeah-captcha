@@ -3,8 +3,11 @@
 -- Zero visitor PII storage; strict fail-open guard on unconfigured shared dict.
 
 local M = {
-    _VERSION = "0.1.0",
+    _VERSION = "0.2.0",
 }
+
+local has_ja4, ja4_mod = pcall(require, "wordyeah_ja4")
+local has_bot_verify, bot_verify_mod = pcall(require, "wordyeah_bot_verify")
 
 local floor = math.floor
 local byte = string.byte
@@ -858,9 +861,13 @@ function M.compute_edge_risk(ctx)
     local ja4 = ctx.ja4
     if ja4 == nil then
         ja4 = vars.ssl_ja4 or vars.http_ssl_ja4 or vars.wordyeah_ja4 or vars.ja4 or get_header(headers, "X-SSL-JA4") or ""
+        if ja4 == "" and has_ja4 and ja4_mod and ja4_mod.get_captured_ja4 then
+            ja4 = ja4_mod.get_captured_ja4({ ngx = n, shared_dict = ctx.shared_dict })
+        end
     end
     ja4 = trim(tostring(ja4 or ""))
 
+    local remote_addr = tostring(ctx.remote_addr or vars.remote_addr or "")
     local markers = ctx.automation_markers or M.DEFAULT_AUTOMATION_MARKERS
     local has_auto = has_any_marker(ua, markers) or has_any_marker(sec_ch_ua, markers)
     local modern_browser = is_modern_browser_ua(ua, markers)
@@ -871,11 +878,23 @@ function M.compute_edge_risk(ctx)
     elseif has_auto then
         score = score + 40
         signals[#signals + 1] = "automation_ua"
+    elseif ctx.verify_search_bots ~= false and has_bot_verify and bot_verify_mod and remote_addr ~= "" then
+        local bv = bot_verify_mod.verify_search_bot(ua, remote_addr, M.ip_matches_cidr, ctx)
+        if bv.spoofed then
+            score = score + 50
+            signals[#signals + 1] = "spoofed_search_bot"
+        end
     end
 
     if ja4 ~= "" and (modern_browser or has_auto) and is_non_browser_ja4(ja4) then
         score = score + 40
         signals[#signals + 1] = "ja4_ua_mismatch"
+    elseif ja4 == "" and modern_browser then
+        local ssl_proto = lower(trim(tostring(ctx.ssl_protocol or vars.ssl_protocol or "")))
+        if ssl_proto == "tlsv1.2" or ssl_proto == "tlsv1.1" or ssl_proto == "tlsv1" or ssl_proto == "sslv3" then
+            score = score + 40
+            signals[#signals + 1] = "tls_ua_mismatch"
+        end
     end
 
     if modern_browser and (accept_lang == "" or sec_fetch_mode == "") then
@@ -1028,27 +1047,38 @@ local function challenge_payload(exp, nonce, difficulty, binding)
 end
 
 function M.sign_challenge_token(secret, exp, nonce, difficulty, binding)
-    local sig = M.hmac_sha256_hex(secret, challenge_payload(exp, nonce, difficulty, binding))
-    return tostring(exp) .. "." .. nonce .. "." .. sig
+    local diff = clamp_difficulty(difficulty)
+    local sig = M.hmac_sha256_hex(secret, challenge_payload(exp, nonce, diff, binding))
+    return tostring(exp) .. "." .. nonce .. "." .. tostring(diff) .. "." .. sig
 end
 
 function M.verify_challenge_token(token, secret, now_ts, difficulty, binding)
     if type(token) ~= "string" or type(secret) ~= "string" or secret == "" then
-        return false, nil, "invalid_args"
+        return false, nil, "invalid_args", nil
     end
-    local exp_str, nonce, sig = match(token, "^(%d+)%.([a-fA-F0-9]+)%.([a-fA-F0-9]+)$")
+    local exp_str, nonce, diff_str, sig = match(token, "^(%d+)%.([a-fA-F0-9]+)%.(%d+)%.([a-fA-F0-9]+)$")
+    local effective_diff
+    if exp_str and nonce and diff_str and sig then
+        effective_diff = clamp_difficulty(tonumber(diff_str))
+        if tostring(effective_diff) ~= diff_str then
+            return false, nil, "malformed", nil
+        end
+    else
+        exp_str, nonce, sig = match(token, "^(%d+)%.([a-fA-F0-9]+)%.([a-fA-F0-9]+)$")
+        effective_diff = clamp_difficulty(difficulty)
+    end
     if not exp_str or not nonce or not sig or #sig ~= 64 then
-        return false, nil, "malformed"
+        return false, nil, "malformed", nil
     end
     local exp = tonumber(exp_str)
     if not exp or exp <= now_ts then
-        return false, nil, "expired"
+        return false, nil, "expired", nil
     end
-    local expected = M.hmac_sha256_hex(secret, challenge_payload(exp_str, nonce, difficulty, binding))
+    local expected = M.hmac_sha256_hex(secret, challenge_payload(exp_str, nonce, effective_diff, binding))
     if not M.constant_time_eq(expected, lower(sig)) then
-        return false, nil, "bad_signature"
+        return false, nil, "bad_signature", nil
     end
-    return true, nonce, "ok"
+    return true, nonce, "ok", effective_diff
 end
 
 local function is_path_protected(uri, opts)
@@ -1091,9 +1121,19 @@ local function check_bypass(uri, remote_addr, ua, opts)
     end
 
     if opts.allow_search_bots then
-        local bot_markers = opts.search_bot_markers or M.DEFAULT_SEARCH_BOT_MARKERS
-        if has_any_marker(ua, bot_markers) then
-            return true, "bypass_search_bot"
+        if opts.verify_search_bots ~= false and has_bot_verify and bot_verify_mod and remote_addr ~= "" then
+            local bv = bot_verify_mod.verify_search_bot(ua, remote_addr, M.ip_matches_cidr, opts)
+            if bv.is_bot_ua then
+                if bv.verified then
+                    return true, "bypass_search_bot"
+                end
+                return false, "spoofed_search_bot"
+            end
+        else
+            local bot_markers = opts.search_bot_markers or M.DEFAULT_SEARCH_BOT_MARKERS
+            if has_any_marker(ua, bot_markers) then
+                return true, "bypass_search_bot"
+            end
         end
     end
 
@@ -1199,6 +1239,43 @@ function M.enforce_edge_clearance(opts)
         return { allowed = true, reason = "unprotected_path" }
     end
 
+    -- 2b. Risk-driven gate mode: zero friction for low-risk human browsers;
+    --     only high-risk traffic or under_attack escalates to dynamic-difficulty PoW.
+    local dynamic_diff = nil
+    local risk_result = nil
+    if opts.risk_driven == true then
+        risk_result = M.compute_edge_risk({
+            ngx = n,
+            headers = headers,
+            var = vars,
+            ua = ua,
+            remote_addr = remote_addr,
+            ja4 = opts.ja4,
+            asn = opts.asn,
+            asn_risk = opts.asn_risk,
+            asn_var = opts.asn_var,
+            asn_risk_map = opts.asn_risk_map,
+            datacenter_asns = opts.datacenter_asns,
+            shared_dict = opts.shared_dict,
+            verify_search_bots = opts.verify_search_bots,
+            bot_cidrs = opts.bot_cidrs,
+            verify_rdns = opts.verify_rdns,
+            allow_agent_pass = false,
+        })
+        local threshold = tonumber(opts.challenge_threshold) or 35
+        if not opts.under_attack and risk_result.score < threshold then
+            return { allowed = true, reason = "low_risk_pass", risk = risk_result }
+        end
+        local base_diff = clamp_difficulty(opts.pow_difficulty or 4)
+        if risk_result.score >= 90 then
+            dynamic_diff = clamp_difficulty(base_diff + 2)
+        elseif risk_result.score >= 70 or opts.under_attack then
+            dynamic_diff = clamp_difficulty(base_diff + 1)
+        else
+            dynamic_diff = base_diff
+        end
+    end
+
     -- 3. Strict Fail-Open Guard: shared dict & HMAC secret must be configured.
     local dict_name = opts.shared_dict or "wordyeah_edge"
     local shared_dict = n and n.shared and n.shared[dict_name]
@@ -1233,7 +1310,7 @@ function M.enforce_edge_clearance(opts)
     end
 
     -- 5. Cookie missing/expired/invalid: issue self-contained PoW interstitial.
-    local difficulty = clamp_difficulty(opts.pow_difficulty or 4)
+    local difficulty = dynamic_diff or clamp_difficulty(opts.pow_difficulty or 4)
     local challenge_ttl = tonumber(opts.challenge_ttl) or 120
     local challenge_exp = now + challenge_ttl
     local challenge_nonce = generate_nonce(n, 16)
@@ -1269,6 +1346,8 @@ function M.enforce_edge_clearance(opts)
         allowed = false,
         reason = "challenge_issued",
         status = status_code,
+        difficulty = difficulty,
+        risk = risk_result,
         token = token,
         nonce = challenge_nonce,
         html = html,
@@ -1359,12 +1438,13 @@ function M.handle_edge_pass(opts)
     local difficulty = clamp_difficulty(opts.pow_difficulty or 4)
     local binding = get_binding(vars, opts)
 
-    local tok_ok, ch_nonce, tok_err = M.verify_challenge_token(token, secret, now, difficulty, binding)
+    local tok_ok, ch_nonce, tok_err, tok_diff = M.verify_challenge_token(token, secret, now, difficulty, binding)
     if not tok_ok then
         return send_json(403, '{"ok":false,"error":"invalid_token_' .. tostring(tok_err) .. '"}')
     end
 
-    if not M.verify_pow(ch_nonce, solution, difficulty) then
+    local verify_diff = tok_diff or difficulty
+    if not M.verify_pow(ch_nonce, solution, verify_diff) then
         return send_json(403, '{"ok":false,"error":"invalid_pow"}')
     end
 
