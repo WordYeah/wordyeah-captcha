@@ -1,0 +1,29 @@
+# syntax=docker/dockerfile:1
+# Builds a minimal FROM scratch image for wordyeah-console from verified official static releases.
+
+FROM alpine:3.21 AS fetcher
+ARG VERSION=v0.9.3
+ARG TARGETARCH=amd64
+ARG RELEASE_BASE_URL=https://wuyan.org/releases/wordyeah-console/releases/download
+
+RUN apk add --no-cache ca-certificates curl \
+  && BIN="wordyeah-console-${VERSION}-linux-${TARGETARCH}" \
+  && curl -fsSL "${RELEASE_BASE_URL}/${VERSION}/${BIN}" -o "/tmp/${BIN}" \
+  && curl -fsSL "${RELEASE_BASE_URL}/${VERSION}/SHA256SUMS.txt" -o /tmp/SHA256SUMS.txt \
+  && cd /tmp \
+  && grep " ${BIN}\$" SHA256SUMS.txt | sha256sum -c - \
+  && install -m 0755 "/tmp/${BIN}" /out/wordyeah-console
+
+FROM scratch
+COPY --from=fetcher /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=fetcher /out/wordyeah-console /wordyeah-console
+
+USER 65532:65532
+EXPOSE 8080
+VOLUME ["/var/lib/wordyeah-console"]
+
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+  CMD ["/wordyeah-console", "-healthcheck"]
+
+ENTRYPOINT ["/wordyeah-console"]
+CMD ["-listen", ":8080", "-data-dir", "/var/lib/wordyeah-console"]

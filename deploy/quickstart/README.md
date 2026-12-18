@@ -1,4 +1,4 @@
-# WordYeah v0.9.2 15-Second All-in-One Quickstart
+# WordYeah v0.9.3 15-Second All-in-One Quickstart
 
 Deploy a paired `wordyeah-console` control plane (`:8081`, embedded single-binary UI) and `wordyeah-captcha` verification edge (`:8080`, automatic HMAC-signed snapshot sync) in 3 steps.
 
@@ -12,20 +12,21 @@ bash init-env.sh
 Set your administrator PBKDF2 password hash in `.env` (keep single quotes around `WORDYEAH_ADMIN_PASSWORD_HASH='...'` so Docker Compose preserves `$` separators):
 
 ```bash
+docker compose build wordyeah-console
 printf 'YourStrongPassword!' | docker compose run --rm --no-deps wordyeah-console -hash-password
 ```
 
 ## 2. Start the Paired Stack
 
 ```bash
-docker compose up -d
+docker compose up -d --build
 ```
 
 Optional multi-replica Redis replay store:
 
 ```bash
 # Set WORDYEAH_REDIS_ADDR=redis:6379 in .env, then run:
-docker compose --profile redis up -d
+docker compose --profile redis up -d --build
 ```
 
 ## 3. Verify Control Plane and Edge Endpoints

@@ -14,7 +14,7 @@ Self-hosted, zero-external-domain Proof-of-Work (PoW) CAPTCHA server, `<= 8KB` b
 - **Drop-in Turnstile compatibility**: Backend `POST /v1/siteverify` accepts both `application/x-www-form-urlencoded` and `application/json` with standard `success` and `error-codes` responses.
 - **Graceful degradation**: Slow or restricted clients can report to `/_challenge/degrade` (HTTP `202`) so form content is preserved for moderation instead of lost.
 
-## 10-Second Single-Binary Quickstart (`v0.9.2`)
+## 10-Second Single-Binary Quickstart (`v0.9.3`)
 
 Install a zero-dependency static binary with automatic CN (`feicode.com`) / Global (`github.com`) mirror failover and mandatory `SHA256SUMS.txt` verification:
 
@@ -41,11 +41,11 @@ curl -fsSL https://wuyan.org/install.sh | sh -s -- --rollback
 
 ### Air-Gapped / Intranet Offline Install
 
-Download `wordyeah-captcha-v0.9.2-linux-amd64.tar.gz` (or `arm64`) and `SHA256SUMS.txt` from [FeiCode Releases](https://feicode.com/wordyeah/wordyeah-captcha/releases/tag/v0.9.2) or [GitHub Releases](https://github.com/WordYeah/wordyeah-captcha/releases), transfer to your internal host, and install with zero outbound network access:
+Download `wordyeah-captcha-v0.9.3-linux-amd64.tar.gz` (or `arm64`) and `SHA256SUMS.txt` from [FeiCode Releases](https://feicode.com/wordyeah/wordyeah-captcha/releases/tag/v0.9.3) or [GitHub Releases](https://github.com/WordYeah/wordyeah-captcha/releases), transfer to your internal host, and install with zero outbound network access:
 
 ```sh
 sha256sum -c SHA256SUMS.txt --ignore-missing
-sh install.sh --from-file ./wordyeah-captcha-v0.9.2-linux-amd64.tar.gz --systemd
+sh install.sh --from-file ./wordyeah-captcha-v0.9.3-linux-amd64.tar.gz --systemd
 ```
 
 ### 15-Second All-in-One Docker Compose (`deploy/quickstart`)

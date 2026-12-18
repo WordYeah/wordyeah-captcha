@@ -6,7 +6,7 @@
 set -eu
 
 COMPONENT="${WORDYEAH_COMPONENT:-captcha}"
-VERSION="${WORDYEAH_VERSION:-v0.9.2}"
+VERSION="${WORDYEAH_VERSION:-v0.9.3}"
 VERSION_EXPLICIT=0
 MIRROR="${WORDYEAH_MIRROR:-auto}"
 CN_BASE_URL="${WORDYEAH_CN_BASE_URL:-https://feicode.com/wordyeah}"
@@ -64,7 +64,7 @@ WordYeah 无言验证双源安装与原子升降级工具
 
 选项:
   --component <captcha|console|all>  安装组件 (默认: captcha)
-  --version <vX.Y.Z|latest>          目标版本 (默认: v0.9.2, 支持 WORDYEAH_VERSION)
+  --version <vX.Y.Z|latest>          目标版本 (默认: v0.9.3, 支持 WORDYEAH_VERSION)
   --mirror <auto|cn|global>          下载源策略 (默认: auto, 2 秒探测 CN 源自动回退 Global)
   --from-file <path>                 纯离线安装模式 (支持单个二进制或 .tar.gz 压缩包, 零网络请求)
   --prefix <dir>                     安装目录 (默认: /usr/local/bin, 无写权限自动回退 $HOME/.local/bin)
@@ -77,7 +77,7 @@ WordYeah 无言验证双源安装与原子升降级工具
   -h, --help                         显示本帮助信息
 
 环境变量:
-  WORDYEAH_VERSION                   默认安装版本 (如 v0.9.2)
+  WORDYEAH_VERSION                   默认安装版本 (如 v0.9.3)
   WORDYEAH_CN_BASE_URL               国内镜像基础地址 (默认: https://feicode.com/wordyeah)
   WORDYEAH_GLOBAL_BASE_URL           全球源基础地址 (默认: https://github.com/wordyeah)
   WORDYEAH_MIRROR_URL                私有内网或测试镜像基础地址覆盖

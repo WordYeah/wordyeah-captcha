@@ -5,7 +5,10 @@
 
 services:
   wordyeah-captcha:
-    image: ghcr.io/wordyeah/wordyeah-captcha:latest
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    image: ${WORDYEAH_CAPTCHA_IMAGE:-wordyeah-captcha:v0.9.3}
     container_name: wordyeah-captcha
     restart: unless-stopped
     ports:

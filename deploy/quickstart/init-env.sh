@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# WordYeah v0.9.2 All-in-One Quickstart Environment Generator
+# WordYeah v0.9.3 All-in-One Quickstart Environment Generator
 # Generates high-entropy 32-byte (64-hex) secrets and writes a 0600 .env file.
 
 set -euo pipefail
@@ -93,7 +93,7 @@ trap cleanup EXIT
 chmod 0600 "$TMP_FILE"
 
 cat > "$TMP_FILE" <<EOF
-# WordYeah v0.9.2 Self-Hosted Quickstart Environment (mode 0600)
+# WordYeah v0.9.3 Self-Hosted Quickstart Environment (mode 0600)
 # Generated at $(date -u +"%Y-%m-%dT%H:%M:%SZ")
 
 # Public URL and transport flags (set WORDYEAH_COOKIE_SECURE=true behind HTTPS)
