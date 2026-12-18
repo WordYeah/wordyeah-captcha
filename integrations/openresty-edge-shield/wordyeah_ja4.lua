@@ -36,15 +36,30 @@ local TLS_VERSION_MAP = {
     [0xfefc] = "d3",
 }
 
+-- Explicit monotonicity rank because DTLS wire versions are bitwise-inverted
+-- (DTLS 1.0 = 0xfeff > DTLS 1.2 = 0xfefd > DTLS 1.3 = 0xfefc).
+local TLS_VERSION_RANK = {
+    [0x0304] = 13,
+    [0x0303] = 12,
+    [0x0302] = 11,
+    [0x0301] = 10,
+    [0x0300] = 3,
+    [0x0002] = 2,
+    [0xfefc] = 13,
+    [0xfefd] = 12,
+    [0xfeff] = 10,
+}
+
 local function resolve_tls_version(versions, fallback_ver)
     local best_num = nil
+    local best_rank = -1
     if type(versions) == "table" then
         for i = 1, #versions do
             local v = versions[i]
-            if type(v) == "number" and not is_grease(v) and TLS_VERSION_MAP[v] then
-                if best_num == nil or v > best_num then
-                    best_num = v
-                end
+            local rank = type(v) == "number" and not is_grease(v) and TLS_VERSION_RANK[v] or nil
+            if rank and rank > best_rank then
+                best_rank = rank
+                best_num = v
             end
         end
     end
@@ -205,13 +220,14 @@ function M.compute_ja4h_prefix(method, http_proto, headers)
 
     for k, v in pairs(headers) do
         local lk = lower(tostring(k))
-        if lk == "cookie" and v ~= nil and tostring(v) ~= "" then
+        local first_val = (type(v) == "table") and v[1] or v
+        if lk == "cookie" and first_val ~= nil and tostring(first_val) ~= "" then
             has_cookie = "c"
-        elseif lk == "referer" and v ~= nil and tostring(v) ~= "" then
+        elseif lk == "referer" and first_val ~= nil and tostring(first_val) ~= "" then
             has_referer = "r"
         else
-            if lk == "accept-language" and type(v) == "string" and v ~= "" then
-                local clean = lower(v:gsub("[^a-zA-Z]", ""))
+            if lk == "accept-language" and type(first_val) == "string" and first_val ~= "" then
+                local clean = lower(first_val:gsub("[^a-zA-Z]", ""))
                 if #clean >= 4 then lang = sub(clean, 1, 4)
                 elseif #clean > 0 then lang = clean .. string.rep("0", 4 - #clean) end
             end

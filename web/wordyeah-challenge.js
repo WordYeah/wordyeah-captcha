@@ -1,16 +1,13 @@
-(function (g, d) {
-  var INSTANCES = {};
-  var seq = 0;
-  var NODE_CN = "https://captcha.wenpai.net/";
-  var NODE_GL = "https://captcha.wuyan.org/";
+((g, d) => {
+  var I = {}, Q = 0;
+  var N1 = "https://captcha.wenpai.net/", N2 = "https://captcha.wuyan.org/";
+  var A = (n, k, v) => n.setAttribute(k, v);
+  var L = s => (s || "").toLowerCase();
+  var pv = e => e && e.preventDefault && e.preventDefault();
+  var J = JSON.stringify, N = Date.now, b64 = o => btoa(J(o));
+  var DK = p => p + "{--a:var(--wy-accent,#5b7cfa);--m:var(--wy-muted,#a3a09b);--b:var(--wy-border,#2e2c29);background:var(--wy-bg,#1c1b19);color:var(--wy-fg,#f3f1ed)}";
 
-  var setAttr = function (n, k, v) { n.setAttribute(k, v); };
-  var lower = function (s) { return (s || "").toLowerCase(); };
-  var darkRule = function (sel) {
-    return sel + "{--a:var(--wy-accent,#5b7cfa);--m:var(--wy-muted,#9aa3b8);--b:var(--wy-border,#232a3d);background:var(--wy-bg,#141824);color:var(--wy-fg,#edf0f7)}";
-  };
-
-  var CSS =
+  var CS =
     ":host{display:block;width:100%}" +
     ".wyc button{all:unset;gap:10px;cursor:pointer}" +
     ".wyc,.wyc *{box-sizing:border-box;font-weight:400;box-shadow:none}" +
@@ -26,541 +23,314 @@
     "[s=ok] .wyi::after{content:'✓'}[s=dg] .wyi::after,[s=err] .wyi::after{content:'!'}" +
     ".wyb{font-size:12px;color:var(--m)}@keyframes wys{to{rotate:360deg}}" +
     "@media(prefers-reduced-motion:reduce){[s=busy] .wyi{animation:none}}" +
-    darkRule(".wyc[t=dark]") +
-    "@media(prefers-color-scheme:dark){" + darkRule(".wyc[t=auto]") + "}" +
+    DK(".wyc[t=dark]") +
+    "@media(prefers-color-scheme:dark){" + DK(".wyc[t=auto]") + "}" +
     "@media (forced-colors:active){.wyc,.wyc[s=err]{forced-color-adjust:none;--a:Highlight;--m:CanvasText;--b:CanvasText;background:Canvas;color:CanvasText;border-color:CanvasText}.wyc button,.wyi,[s=dg] .wyi,[s=err] .wyi{color:ButtonText;border-color:ButtonText}[s=ok] .wyi{color:Highlight}}";
 
-  var tick = function () { return new Promise(function (r) { setTimeout(r, 0); }); };
+  var tk = () => new Promise(r => setTimeout(r, 0));
+  var fb = (ep, ex) => ex || (ep.indexOf(N1) == 0 ? N2 + ep.slice(N1.length) : ep.indexOf(N2) == 0 ? N1 + ep.slice(N2.length) : "");
 
-  function resolveFallback(ep, explicit) {
-    if (explicit) return explicit;
-    if (ep.indexOf(NODE_CN) === 0) return NODE_GL + ep.slice(NODE_CN.length);
-    if (ep.indexOf(NODE_GL) === 0) return NODE_CN + ep.slice(NODE_GL.length);
-    return "";
+  function sha(m) {
+    var b = typeof m == "string" ? new TextEncoder().encode(m) : m instanceof Uint8Array ? m : new Uint8Array(m);
+    var l = b.length, n = ((l + 9 + 63) >> 6) << 6, p = new Uint8Array(n), v = new DataView(p.buffer);
+    var K = sha.k, H0 = sha.h, i, j, c, f, M = 2 ** 32;
+    if (!K) {
+      K = sha.k = []; H0 = sha.h = [];
+      for (c = 2, i = 0; i < 64; c++) {
+        for (f = 1, j = 2; j * j <= c; j++) if (!(c % j)) { f = 0; break; }
+        if (f) {
+          if (i < 8) H0[i] = ((c ** 0.5 % 1) * M) | 0;
+          K[i++] = ((c ** (1 / 3) % 1) * M) | 0;
+        }
+      }
+    }
+    p.set(b); p[l] = 128;
+    v.setUint32(n - 8, Math.floor(l / 536870912));
+    v.setUint32(n - 4, (l << 3) >>> 0);
+    var H = H0.slice(), w = new Int32Array(64), r = (x, s) => (x >>> s) | (x << (32 - s));
+    for (var o = 0; o < n; o += 64) {
+      for (i = 0; i < 16; i++) w[i] = v.getInt32(o + i * 4);
+      for (; i < 64; i++) {
+        w[i] = (w[i - 16] + (r(w[i - 15], 7) ^ r(w[i - 15], 18) ^ (w[i - 15] >>> 3)) +
+          w[i - 7] + (r(w[i - 2], 17) ^ r(w[i - 2], 19) ^ (w[i - 2] >>> 10))) | 0;
+      }
+      var a = H[0], x = H[1], y = H[2], z = H[3], e = H[4], q = H[5], t = H[6], u = H[7];
+      for (i = 0; i < 64; i++) {
+        var t1 = (u + (r(e, 6) ^ r(e, 11) ^ r(e, 25)) + ((e & q) ^ (~e & t)) + K[i] + w[i]) | 0;
+        var t2 = ((r(a, 2) ^ r(a, 13) ^ r(a, 22)) + ((a & x) ^ (a & y) ^ (x & y))) | 0;
+        u = t; t = q; q = e; e = (z + t1) | 0; z = y; y = x; x = a; a = (t1 + t2) | 0;
+      }
+      H[0] = (H[0] + a) | 0; H[1] = (H[1] + x) | 0; H[2] = (H[2] + y) | 0; H[3] = (H[3] + z) | 0;
+      H[4] = (H[4] + e) | 0; H[5] = (H[5] + q) | 0; H[6] = (H[6] + t) | 0; H[7] = (H[7] + u) | 0;
+    }
+    for (var s = "", i = 0; i < 8; i++) s += ((H[i] >>> 0) + M).toString(16).slice(1);
+    return s;
   }
 
-  function sanitizeAction(raw) {
-    return (typeof raw === "string" ? raw : "").replace(/[^a-zA-Z0-9._:-]/g, "").slice(0, 64);
+  function sh(s) {
+    var cs = (typeof isSecureContext == "undefined" || isSecureContext) && typeof crypto != "undefined" && crypto && crypto.subtle;
+    return cs ? cs.digest("SHA-256", (sh.t || (sh.t = new TextEncoder())).encode(s)).then(b => {
+      for (var a = new Uint8Array(b), o = "", k = 0; k < a.length; k++) o += (a[k] + 256).toString(16).slice(1);
+      return o;
+    }) : sha(s);
   }
 
-  function postJson(url, body, timeoutMs, keepalive) {
-    var opts = {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body)
-    };
-    if (keepalive) opts.keepalive = true;
-    var ac = typeof g.AbortController === "function" ? new g.AbortController() : null;
-    if (ac) opts.signal = ac.signal;
-    if (!timeoutMs || timeoutMs <= 0) return g.fetch(url, opts);
-    return new Promise(function (resolve, reject) {
-      var done = false;
-      var timer = setTimeout(function () {
-        if (done) return;
-        done = true;
-        if (ac) { try { ac.abort(); } catch (_) {} }
-        reject({ code: "timeout", retryable: true });
-      }, timeoutMs);
-      Promise.resolve()
-        .then(function () { return g.fetch(url, opts); })
-        .then(
-          function (res) {
-            if (done) return;
-            done = true;
-            clearTimeout(timer);
-            resolve(res);
-          },
-          function (err) {
-            if (done) return;
-            done = true;
-            clearTimeout(timer);
-            reject(err && err.name === "AbortError" ? { code: "timeout", retryable: true } : err);
-          }
-        );
+  function pj(u, b, ms, ka) {
+    var o = { method: "POST", headers: { "Content-Type": "application/json" }, body: J(b) };
+    var ac = typeof g.AbortController == "function" ? new g.AbortController() : null;
+    if (ka) o.keepalive = true;
+    if (ac) o.signal = ac.signal;
+    if (!ms || ms <= 0) return g.fetch(u, o);
+    return new Promise((r, j) => {
+      var dn = 0, tm = setTimeout(() => {
+        if (dn) return;
+        dn = 1;
+        if (ac) try { ac.abort(); } catch {}
+        j({ code: "timeout", retryable: true });
+      }, ms);
+      Promise.resolve().then(() => g.fetch(u, o)).then(
+        v => { if (!dn) { dn = 1; clearTimeout(tm); r(v); } },
+        e => { if (!dn) { dn = 1; clearTimeout(tm); j(e && e.name == "AbortError" ? { code: "timeout", retryable: true } : e); } }
+      );
     });
   }
 
-  async function issueChallenge(ep, fep, payload, timeoutMs) {
-    async function attempt(url) {
-      var res = await postJson(url, payload, timeoutMs);
-      if (!res || !res.ok) {
-        var st = res ? res.status : 0;
-        var retryable = st >= 500 || !st;
-        throw { code: retryable ? "http_" + (st || "err") : String(st), status: st, retryable: retryable };
+  async function iss(ep, fep, b, ms) {
+    async function at(u) {
+      var r = await pj(u, b, ms);
+      if (!r || !r.ok) {
+        var s = r ? r.status : 0, rt = s >= 500 || !s;
+        throw { code: rt ? "http_" + (s || "err") : "" + s, status: s, retryable: rt };
       }
-      return res.json();
+      return r.json();
     }
-    try {
-      return await attempt(ep);
-    } catch (err) {
-      var retryable = !err || err.code === "timeout" || err.retryable || !err.status;
-      if (retryable && fep && fep !== ep) {
-        return await attempt(fep);
-      }
-      throw err;
+    try { return await at(ep); }
+    catch (e) {
+      if ((!e || e.code == "timeout" || e.retryable || !e.status) && fep && fep != ep) return await at(fep);
+      throw e;
     }
   }
 
-  async function core(c, ms, yieldFn, sig) {
-    var cs = typeof crypto !== "undefined" && crypto && crypto.subtle;
-    if (!cs) throw { code: "webcrypto_unavailable" };
-    var te = new TextEncoder();
-    var end = Date.now() + ms;
-    var sha = function (s) {
-      return cs.digest("SHA-256", te.encode(s)).then(function (b) {
-        var a = new Uint8Array(b);
-        var out = "";
-        for (var k = 0; k < a.length; k++) out += (a[k] + 256).toString(16).slice(1);
-        return out;
-      });
-    };
-    var isCap = c.provider === "cap" || String(c.version || "").indexOf("cap") === 0;
-    var sl = c.salt || "";
-    var tg = c.challenge || "";
-    var tk = c.token || tg;
-    var sg = String(c.signature || "");
-    var df = +c.difficulty || 4;
-    var pf = "0".repeat(df);
-    var mx = isCap ? Infinity : +c.maxnumber || 50000;
+  async function core(c, ms, y, sx) {
+    var end = Date.now() + ms, cap = c.provider == "cap" || !("" + (c.version || "")).indexOf("cap");
+    var sl = c.salt || "", tg = c.challenge || "", t = c.token || tg, sg = "" + (c.signature || "");
+    var df = +c.difficulty || 4, pf = "0".repeat(df), mx = cap ? 1 / 0 : +c.maxnumber || 5e4;
     for (var i = 0; i <= mx; i++) {
-      if (i && i % 2000 === 0) {
+      if (i && !(i % 2e3)) {
         if (Date.now() >= end) throw { code: "timeout" };
-        if (yieldFn) await yieldFn();
+        if (y) await y();
       }
-      var h = await sha(isCap ? tk + ":" + sl + ":" + i : sl + i);
-      if (isCap ? h.indexOf(pf) === 0 : h === tg) {
-        var out = isCap
-          ? { token: tk, salt: sl, difficulty: df, expires_at: +c.expires_at, signature: sg, nonce: i }
+      var h = await sh(cap ? t + ":" + sl + ":" + i : sl + i);
+      if (cap ? !h.indexOf(pf) : h == tg) {
+        var p = cap
+          ? { token: t, salt: sl, difficulty: df, expires_at: +c.expires_at, signature: sg, nonce: i }
           : { algorithm: "SHA-256", challenge: tg, number: i, salt: sl, signature: sg };
-        if (sig) out.signals = sig;
-        return btoa(JSON.stringify(out));
+        if (sx) p.signals = sx;
+        return btoa(JSON.stringify(p));
       }
     }
     throw { code: "unsolved" };
   }
 
-  function solveInWorker(c, ms, sig) {
-    if (!(g.Worker && g.Blob && g.URL && g.URL.createObjectURL)) {
-      return Promise.reject(1);
-    }
-    return new Promise(function (resolve, reject) {
-      var url, worker, timer, cleaned = false;
-      function cleanup() {
-        if (cleaned) return;
-        cleaned = true;
-        clearTimeout(timer);
-        if (worker) {
-          try { worker.terminate(); } catch (_) {}
-          worker = null;
-        }
-        if (url) {
-          try { g.URL.revokeObjectURL(url); } catch (_) {}
-          url = null;
-        }
-      }
+  function wk(code, ms, start) {
+    var U = g.URL;
+    if (!(g.Worker && g.Blob && U && U.createObjectURL)) return Promise.reject(1);
+    var u = U.createObjectURL(new g.Blob([code], { type: "application/javascript" }));
+    return new Promise((r, j) => {
+      var t, ak = 0, ws = [], cl = 0, end = N() + ms;
+      var x = () => {
+        if (cl) return;
+        cl = 1; clearTimeout(t);
+        ws.forEach(w => { try { w.terminate(); } catch {} });
+        ws.length = 0;
+        try { U.revokeObjectURL(u); } catch {}
+      };
+      var fl = e => { if (!cl) { x(); j(e); } };
+      var oa = () => { if (!ak) { ak = 1; clearTimeout(t); t = setTimeout(() => fl({ code: "timeout" }), Math.max(1, end - N())); } };
+      var spawn = onMsg => {
+        var w = new g.Worker(u);
+        ws.push(w);
+        w.onmessage = e => {
+          if (cl) return;
+          var m = e && e.data;
+          if (m && m[0] == 2) { oa(); return; }
+          oa(); onMsg(w, m);
+        };
+        w.onerror = e => { pv(e); fl(1); };
+        return w;
+      };
       try {
-        var body = "onmessage=async function(e){try{postMessage([await(" + core.toString() + ")(e.data[0],e.data[1],0,e.data[2])])}catch(k){postMessage([0,k&&k.code?k:1])}}";
-        url = g.URL.createObjectURL(new g.Blob([body], { type: "application/javascript" }));
-        worker = new g.Worker(url);
-        timer = setTimeout(function () {
-          cleanup();
-          reject({ code: "timeout" });
-        }, ms);
-        worker.onmessage = function (e) {
-          cleanup();
-          if (e && e.data && e.data[0]) resolve(e.data[0]);
-          else reject(e && e.data ? e.data[1] : 1);
-        };
-        worker.onerror = function () {
-          cleanup();
-          reject(1);
-        };
-        worker.postMessage([c, ms, sig]);
-      } catch (_) {
-        cleanup();
-        reject(1);
-      }
+        t = setTimeout(() => fl(ms >= 120 ? 1 : { code: "timeout" }), ms >= 120 ? Math.min(500, ms >> 1) : ms);
+        start(spawn, r, fl, x, end);
+      } catch { fl(1); }
     });
   }
 
-  function isPowV2(c) {
-    return !!(c && (c.provider === "wordyeah-pow-v2" || (c.version === 2 && Array.isArray(c.challenges))));
-  }
+  var W = (c, ms, sx) => wk(
+    "var sha=" + sha + ",sh=" + sh + ";onmessage=async e=>{postMessage([2]);try{postMessage([await(" + core + ")(e.data[0],e.data[1],0,e.data[2])])}catch(k){postMessage([0,k&&k.code?k:1])}}",
+    ms,
+    (spawn, r, fl, x) => spawn((_, m) => { x(); m && m[0] ? r(m[0]) : fl(m ? m[1] : 1); }).postMessage([c, ms, sx])
+  );
 
-  function encodeV2(c, solutions, sig) {
-    var chs = c.challenges || [];
-    var cnt = +c.count || chs.length;
-    var sm = +c.submax || 50000;
-    var out = {
-      algorithm: c.algorithm || "SHA-256",
-      version: 2,
-      salt: c.salt || "",
-      count: cnt,
-      submax: sm,
-      challenges: chs,
-      solutions: solutions,
-      signature: String(c.signature || "")
-    };
-    if (sig) out.signals = sig;
-    return btoa(JSON.stringify(out));
-  }
+  var isV2 = c => !!(c && (c.provider == "wordyeah-pow-v2" || (c.version == 2 && Array.isArray(c.challenges))));
+  var encV2 = (c, sol, sx) => {
+    var chs = c.challenges || [], cnt = +c.count || chs.length, sm = +c.submax || 5e4;
+    var p = { algorithm: c.algorithm || "SHA-256", version: 2, salt: c.salt || "", count: cnt, submax: sm, challenges: chs, solutions: sol, signature: "" + (c.signature || "") };
+    if (sx) p.signals = sx;
+    return b64(p);
+  };
 
-  async function solveSubV2(idx, salt, target, submax, endMs, yieldFn) {
-    var cs = typeof crypto !== "undefined" && crypto && crypto.subtle;
-    if (!cs) throw { code: "webcrypto_unavailable" };
-    if (Date.now() >= endMs) throw { code: "timeout" };
-    var te = new TextEncoder();
-    var pfx = salt + ":" + idx + ":";
-    for (var n = 0; n <= submax; n++) {
-      if (n && n % 2000 === 0) {
-        if (Date.now() >= endMs) throw { code: "timeout" };
-        if (yieldFn) await yieldFn();
+  async function subV2(idx, sl, tg, sm, end, y) {
+    if (Date.now() >= end) throw { code: "timeout" };
+    for (var pf = sl + ":" + idx + ":", n = 0; n <= sm; n++) {
+      if (n && !(n % 2e3)) {
+        if (Date.now() >= end) throw { code: "timeout" };
+        if (y) await y();
       }
-      var b = await cs.digest("SHA-256", te.encode(pfx + n));
-      var a = new Uint8Array(b);
-      var out = "";
-      for (var k = 0; k < a.length; k++) out += (a[k] + 256).toString(16).slice(1);
-      if (out === target) return n;
+      if ((await sh(pf + n)) == tg) return n;
     }
     throw { code: "unsolved" };
   }
 
-  async function coreV2(c, ms, yieldFn, sig) {
-    var chs = c.challenges || [];
-    var cnt = +c.count || chs.length;
-    var sm = +c.submax || 50000;
-    var sl = c.salt || "";
-    var end = Date.now() + ms;
+  async function coreV2(c, ms, y, sx) {
+    var chs = c.challenges || [], cnt = +c.count || chs.length, sm = +c.submax || 5e4, sl = c.salt || "", end = Date.now() + ms;
     if (!cnt || chs.length < cnt) throw { code: "unsolved" };
-    var sol = new Array(cnt);
-    for (var i = 0; i < cnt; i++) {
-      sol[i] = await solveSubV2(i, sl, chs[i], sm, end, yieldFn);
-      if (yieldFn) await yieldFn();
+    for (var sol = new Array(cnt), i = 0; i < cnt; i++) {
+      sol[i] = await subV2(i, sl, chs[i], sm, end, y);
+      if (y) await y();
     }
-    return encodeV2(c, sol, sig);
+    return encV2(c, sol, sx);
   }
 
-  function solveV2InWorkers(c, ms, sig) {
-    if (!(g.Worker && g.Blob && g.URL && g.URL.createObjectURL)) {
-      return Promise.reject(1);
-    }
-    var chs = c.challenges || [];
-    var cnt = +c.count || chs.length;
-    var sm = +c.submax || 50000;
-    var sl = c.salt || "";
+  function W2(c, ms, sx) {
+    var chs = c.challenges || [], cnt = +c.count || chs.length, sm = +c.submax || 5e4, sl = c.salt || "";
     if (!cnt || chs.length < cnt) return Promise.reject({ code: "unsolved" });
-
-    return new Promise(function (resolve, reject) {
-      var url, timer, workers = [], cleaned = false;
-      var next = 0, done = 0, sol = new Array(cnt);
-      var end = Date.now() + ms;
-      var hc = (g.navigator && g.navigator.hardwareConcurrency) || 2;
-      var poolSize = Math.max(1, Math.min(hc, 4, cnt));
-
-      function cleanup() {
-        if (cleaned) return;
-        cleaned = true;
-        clearTimeout(timer);
-        for (var j = 0; j < workers.length; j++) {
-          try { workers[j].terminate(); } catch (_) {}
-        }
-        workers.length = 0;
-        if (url) {
-          try { g.URL.revokeObjectURL(url); } catch (_) {}
-          url = null;
-        }
+    return wk(
+      "var sha=" + sha + ",sh=" + sh + ",fn=" + subV2 + ";onmessage=async e=>{var d=e.data;postMessage([2]);try{postMessage([1,d[0],await fn(d[0],d[1],d[2],d[3],d[4])])}catch(k){postMessage([0,d[0],k&&k.code?k:1])}}",
+      ms,
+      (spawn, r, fl, x, end) => {
+        var nx = 0, dn = 0, sol = new Array(cnt);
+        var ps = Math.max(1, Math.min((g.navigator && g.navigator.hardwareConcurrency) || 2, 4, cnt));
+        var as = w => { if (nx < cnt) { var i = nx++; w.postMessage([i, sl, chs[i], sm, end]); } };
+        for (var p = 0; p < ps; p++) as(spawn((w, m) => {
+          if (m && m[0] == 1) {
+            sol[m[1]] = m[2];
+            ++dn == cnt ? (x(), r(encV2(c, sol, sx))) : as(w);
+          } else fl(m ? m[2] : 1);
+        }));
       }
-
-      function fail(err) {
-        if (cleaned) return;
-        cleanup();
-        reject(err);
-      }
-
-      function assign(w) {
-        if (cleaned || next >= cnt) return;
-        var idx = next++;
-        w.postMessage([idx, sl, chs[idx], sm, end]);
-      }
-
-      try {
-        var body =
-          "var fn=" + solveSubV2.toString() + ";" +
-          "onmessage=async function(e){var d=e.data;try{postMessage([1,d[0],await fn(d[0],d[1],d[2],d[3],d[4])])}catch(k){postMessage([0,d[0],k&&k.code?k:1])}}";
-        url = g.URL.createObjectURL(new g.Blob([body], { type: "application/javascript" }));
-        timer = setTimeout(function () { fail({ code: "timeout" }); }, ms);
-        for (var p = 0; p < poolSize; p++) {
-          (function () {
-            var w = new g.Worker(url);
-            workers.push(w);
-            w.onmessage = function (e) {
-              if (cleaned) return;
-              var m = e && e.data;
-              if (m && m[0] === 1) {
-                sol[m[1]] = m[2];
-                done++;
-                if (done === cnt) {
-                  cleanup();
-                  resolve(encodeV2(c, sol, sig));
-                } else {
-                  assign(w);
-                }
-              } else {
-                fail(m ? m[2] : 1);
-              }
-            };
-            w.onerror = function () { fail(1); };
-            assign(w);
-          })();
-        }
-      } catch (_) {
-        fail(1);
-      }
-    });
+    );
   }
 
-  function solve(c, o) {
-    var ms = +(o && o.timeoutMs) || 5000;
-    var sig = o && o.signals;
-    if (isPowV2(c)) {
-      return solveV2InWorkers(c, ms, sig).catch(function (e) {
-        return e === 1 ? coreV2(c, ms, tick, sig) : Promise.reject(e);
-      });
-    }
-    return solveInWorker(c, ms, sig).catch(function (e) {
-      return e === 1 ? core(c, ms, tick, sig) : Promise.reject(e);
-    });
+  function solve(c, o = {}) {
+    var ms = +(o && o.timeoutMs) || 5e3, sx = o && o.signals, st = N();
+    var rm = () => Math.max(Math.min(ms, 100), ms - (N() - st));
+    return isV2(c)
+      ? W2(c, ms, sx).catch(e => e == 1 ? coreV2(c, rm(), tk, sx) : Promise.reject(e))
+      : W(c, ms, sx).catch(e => e == 1 ? core(c, rm(), tk, sx) : Promise.reject(e));
   }
 
-  function render(el, o) {
-    o = o || {};
-    el = typeof el === "string" ? d.querySelector(el) : el;
+  function render(el, o = {}) {
+    el = typeof el == "string" ? d.querySelector(el) : el;
     if (!el) return null;
+    var G = k => o[k] !== undefined ? o[k] : el.getAttribute("data-" + k.replace(/[A-Z]/g, m => "-" + L(m)));
+    var B0 = k => (k = G(k), k === true || k == "true");
+    var nc = G("nonce"), lg = L(G("lang") || "auto");
+    var z = lg == "auto" ? !L((d.documentElement && d.documentElement.lang) || (g.navigator && g.navigator.language) || "zh").indexOf("zh") : lg == "zh";
+    var T = (z ? "点击验证|验证中|验证已通过|验证失败，点击重试|兼容验证|无言验证" : "Click to verify|Verifying|Verified|Failed, click to retry|Fallback|WordYeah").split("|");
+    var th = L(G("theme")), md = L(G("mode") || (B0("auto") ? "auto" : ""));
+    var id = "wyc-" + (++Q), sid = id + "-s", sk = G("sitekey") || "";
+    var ep = G("endpoint") || G("issueUrl") || "/v1/public/challenge/issue";
+    var fep = fb(ep, G("fallbackEndpoint") || "");
+    var dep = G("degradeEndpoint") || ep.replace("issue", "degrade");
+    var nm = G("inputName") || "wordyeah-token";
+    var br = B0("whitelabel") ? "" : (G("brand") != null ? G("brand") : T[5]);
+    var rm = +G("timeoutMs"), fms = rm > 0 ? rm : 3500, sms = rm > 0 ? rm : 5e3;
+    var fc = B0("failClosed"), rp = G("provider") || "", ra = G("action");
+    var ac = (typeof ra == "string" ? ra : "").replace(/[^\w.:-]/g, "").slice(0, 64);
 
-    var getOpt = function (k) {
-      return o[k] !== undefined
-        ? o[k]
-        : el.getAttribute("data-" + k.replace(/[A-Z]/g, function (m) { return "-" + lower(m); }));
-    };
-
-    var nonce = getOpt("nonce");
-    var lg = lower(getOpt("lang") || "auto");
-    var isZh = lg === "auto"
-      ? lower((d.documentElement && d.documentElement.lang) || (g.navigator && g.navigator.language) || "zh").indexOf("zh") === 0
-      : lg === "zh";
-    var T = (isZh
-      ? "点击验证|验证中|验证已通过|验证失败，点击重试|兼容验证|无言验证|需 HTTPS 环境（已降级）"
-      : "Click to verify|Verifying|Verified|Failed, click to retry|Fallback|WordYeah|HTTPS required (degraded)"
-    ).split("|");
-
-    var theme = lower(getOpt("theme"));
-    if (theme !== "light" && theme !== "dark") theme = "auto";
-
-    var mode = lower(getOpt("mode") || (o.auto || getOpt("auto") === "true" ? "auto" : ""));
-    if (mode !== "auto" && mode !== "invisible") mode = "checkbox";
-
-    var id = "wyc-" + (++seq);
-    var sid = id + "-s";
-    var sk = getOpt("sitekey") || "";
-    var ep = getOpt("endpoint") || getOpt("issueUrl") || "/v1/public/challenge/issue";
-    var fep = resolveFallback(ep, getOpt("fallbackEndpoint") || "");
-    var dep = getOpt("degradeEndpoint") || ep.replace("issue", "degrade");
-    var inputName = getOpt("inputName") || "wordyeah-token";
-    var wl = getOpt("whitelabel") === "true" || o.whitelabel === true;
-    var brand = wl ? "" : (getOpt("brand") != null ? getOpt("brand") : T[5]);
-    var rawMs = +getOpt("timeoutMs");
-    var fetchMs = rawMs > 0 ? rawMs : 3500;
-    var solveMs = rawMs > 0 ? rawMs : 5000;
-    var failClosed = getOpt("failClosed") === "true" || o.failClosed === true;
-    var reqProvider = getOpt("provider") || "";
-    var act = sanitizeAction(getOpt("action"));
-
-    el.style.display = mode === "invisible" ? "none" : "block";
+    if (th != "light" && th != "dark") th = "auto";
+    if (md != "auto" && md != "invisible") md = "checkbox";
+    el.style.display = md == "invisible" ? "none" : "block";
     el.style.width = "100%";
 
-    var sr = el.shadowRoot || (typeof el.attachShadow === "function" ? el.attachShadow({ mode: "open" }) : null);
-    var htmlHead =
-      '<div class="wy-challenge wyc" t="' + theme + '" m="' + mode + '">' +
-      '<button type="button" role="checkbox" aria-checked="false" aria-describedby="' + sid + '" tabindex="0"><i class="wyi" aria-hidden="true"></i><span id="' + sid + '" role="status" aria-live="polite"></span></button>' +
-      '<span class="wyb"><span></span></span>';
-    var card, field;
+    var sr = el.shadowRoot || (typeof el.attachShadow == "function" ? el.attachShadow({ mode: "open" }) : null);
+    var ht = '<div class="wy-challenge wyc" t="' + th + '" m="' + md + '"><button type="button" role="checkbox" aria-checked="false" aria-describedby="' + sid + '" tabindex="0"><i class="wyi" aria-hidden="true"></i><span id="' + sid + '" role="status" aria-live="polite"></span></button><span class="wyb"><span></span></span>';
+    var sty = (t, i) => { var s = d.createElement("style"); if (i) s.id = i; if (nc) A(s, "nonce", nc); s.textContent = CS; t.appendChild(s); };
+    var b, f;
     if (sr) {
-      sr.innerHTML = htmlHead + "</div>";
-      card = sr.firstChild;
-      var sShadow = d.createElement("style");
-      if (nonce) setAttr(sShadow, "nonce", nonce);
-      sShadow.textContent = CSS;
-      sr.appendChild(sShadow);
-      field = d.createElement("input");
-      setAttr(field, "type", "hidden");
-      field.type = "hidden";
-      field.name = inputName;
-      el.innerHTML = "";
-      el.appendChild(field);
+      sr.innerHTML = ht + "</div>"; b = sr.firstChild; sty(sr);
+      f = d.createElement("input"); A(f, "type", "hidden"); f.name = nm;
+      el.innerHTML = ""; el.appendChild(f);
     } else {
-      if (!d.getElementById("wy-s") && d.head) {
-        var s0 = d.createElement("style");
-        s0.id = "wy-s";
-        if (nonce) setAttr(s0, "nonce", nonce);
-        s0.textContent = CSS;
-        d.head.appendChild(s0);
-      }
-      el.innerHTML = htmlHead + '<input type="hidden"></div>';
-      card = el.firstChild;
-      field = card.children[2];
-      field.name = inputName;
+      if (!d.getElementById("wy-s") && d.head) sty(d.head, "wy-s");
+      el.innerHTML = ht + '<input type="hidden"></div>';
+      b = el.firstChild; f = b.lastChild; f.name = nm;
     }
 
-    var btn = card.children[0];
-    var badge = card.children[1];
-    var statusEl = btn.lastChild;
-    setAttr(btn, "aria-describedby", sid);
-    setAttr(statusEl, "id", sid);
-    var busy = false;
-    var provider = reqProvider || "altcha";
-    var mountTs = Date.now(), interacted = false;
-    var onTr = function (e) { if (e && e.isTrusted === true) interacted = true; };
-    ["pointerdown", "keydown", "focusin"].forEach(function (ev) {
-      var po = { passive: true };
-      if (d.addEventListener) d.addEventListener(ev, onTr, po);
-      el.addEventListener(ev, onTr, po);
-      btn.addEventListener(ev, onTr, po);
-    });
+    var [u, bd] = b.children, st = u.lastChild, B = 0, P0 = rp || "altcha", mt = N(), it = false;
+    var oi = e => { if (e && e.isTrusted === true) it = true; }, po = { passive: true };
+    var em = (n, x) => el.dispatchEvent(new g.CustomEvent("wordyeah:" + n, { detail: x, bubbles: true }));
+    var ss = (k, t, x) => {
+      A(b, "s", k); st.textContent = t; u.disabled = !!x;
+      A(u, "aria-busy", k == "busy"); A(u, "aria-checked", k == "ok"); A(u, "aria-invalid", k == "err");
+    };
+    ["pointerdown", "keydown", "focusin"].forEach(v => [d, el, u].forEach(t => t.addEventListener && t.addEventListener(v, oi, po)));
+    ss("idle", T[0]);
+    if (br) bd.lastChild.textContent = br; else bd.style.display = "none";
 
-    function emit(name, detail) {
-      el.dispatchEvent(new g.CustomEvent("wordyeah:" + name, { detail: detail, bubbles: true }));
-    }
-
-    function setState(st, text, disabled) {
-      setAttr(card, "s", st);
-      statusEl.textContent = text;
-      btn.disabled = !!disabled;
-      setAttr(btn, "aria-busy", st === "busy");
-      setAttr(btn, "aria-checked", st === "ok");
-      setAttr(btn, "aria-invalid", st === "err");
-    }
-
-    function isInsecure() {
-      return g.isSecureContext === false || !g.crypto || !g.crypto.subtle;
-    }
-
-    setState("idle", T[0], false);
-    if (brand) badge.lastChild.textContent = brand;
-    else badge.style.display = "none";
-
-    async function degrade(reason, msg) {
-      var meta = { id: id, sitekey: sk, reason: reason, degraded: true };
-      setState("dg", msg || T[4], false);
+    async function deg(r, msg) {
+      var m = { id, sitekey: sk, reason: r, degraded: true };
+      ss("dg", msg || T[4]);
       if (dep) {
-        var payload = { sitekey: sk, provider: provider, reason: reason };
-        if (g.fetch) {
-          await postJson(dep, payload, 2000, true).catch(function () {});
-        } else if (g.navigator && typeof g.navigator.sendBeacon === "function" && g.Blob) {
-          try {
-            g.navigator.sendBeacon(dep, new g.Blob([JSON.stringify(payload)], { type: "application/json" }));
-          } catch (_) {}
+        var p = { sitekey: sk, provider: P0, reason: r };
+        if (g.fetch) await pj(dep, p, 2e3, true).catch(() => {});
+        else if (g.navigator && g.navigator.sendBeacon && g.Blob) {
+          try { g.navigator.sendBeacon(dep, new g.Blob([J(p)], { type: "application/json" })); } catch {}
         }
       }
-      if (reason === "timeout" && o.onTimeout) o.onTimeout(meta);
-      if (o.onDegrade) o.onDegrade(meta);
-      emit("degraded", meta);
-      emit("degrade", meta);
+      if (r == "timeout" && o.onTimeout) o.onTimeout(m);
+      if (o.onDegrade) o.onDegrade(m);
+      em("degraded", m); em("degrade", m);
     }
 
     async function run() {
-      if (busy) return;
-      if (isInsecure()) {
-        if (failClosed) {
-          setState("err", T[6], false);
-          if (o.onError) o.onError({ code: "insecure_context" });
-          emit("error", { id: id, error: "insecure_context" });
-        } else {
-          await degrade("insecure_context", T[6]);
-        }
-        return;
-      }
-      busy = true;
-      var sig = {
-        dwell_ms: Math.min(300000, Math.max(0, Math.round(Date.now() - mountTs))),
-        interacted: interacted,
-        webdriver: Boolean(g.navigator && g.navigator.webdriver),
+      if (B) return;
+      B = 1;
+      var sx = {
+        dwell_ms: Math.min(3e5, Math.max(0, Math.round(N() - mt))),
+        interacted: it,
+        webdriver: !!(g.navigator && g.navigator.webdriver),
         hidden: d.visibilityState === "hidden"
       };
-      setState("busy", T[1], true);
+      ss("busy", T[1], 1);
       try {
-        var reqBody = { sitekey: sk };
-        if (reqProvider) reqBody.provider = reqProvider;
-        if (act) reqBody.action = act;
-        var data = await issueChallenge(ep, fep, reqBody, fetchMs);
-        var ch = data && data.challenge && data.challenge.salt ? data.challenge : data;
-        provider = String((ch && ch.provider) || (data && data.provider) || provider || "altcha");
-        var tok = await solve(ch, { timeoutMs: solveMs, signals: sig });
-        field.value = tok;
-        setState("ok", T[2], true);
-        if (o.onSuccess) o.onSuccess(tok, { id: id, provider: provider });
+        var qb = { sitekey: sk };
+        if (rp) qb.provider = rp;
+        if (ac) qb.action = ac;
+        var j = await iss(ep, fep, qb, fms), ch = j && j.challenge && j.challenge.salt ? j.challenge : j;
+        P0 = "" + ((ch && ch.provider) || (j && j.provider) || P0 || "altcha");
+        var tok = await solve(ch, { timeoutMs: sms, signals: sx });
+        f.value = tok; ss("ok", T[2], 1);
+        if (o.onSuccess) o.onSuccess(tok, { id, provider: P0 });
         if (o.callback) o.callback(tok);
-        emit("verified", { id: id, token: tok });
+        em("verified", { id, token: tok });
       } catch (e) {
-        var code = e && e.code ? String(e.code) : "network_error";
-        var canDegrade =
-          !failClosed &&
-          (code === "timeout" ||
-            code === "webcrypto_unavailable" ||
-            code === "insecure_context" ||
-            code === "network_error" ||
-            !!(e && e.retryable));
-        if (canDegrade) {
-          await degrade(code);
-        } else {
-          setState("err", T[3], false);
-          if (o.onError) o.onError(e);
-          emit("error", { id: id, error: code });
-        }
-      } finally {
-        busy = false;
-      }
+        var c = e && e.code ? "" + e.code : "network_error";
+        if (!fc && (c == "timeout" || c == "network_error" || !!(e && e.retryable))) await deg(c);
+        else { ss("err", T[3]); if (o.onError) o.onError(e); em("error", { id, error: c }); }
+      } finally { B = 0; }
     }
 
-    btn.addEventListener("click", run);
-    btn.addEventListener("keydown", function (e) {
-      if (e && (e.key === "Enter" || e.key === " ")) {
-        if (e.preventDefault) e.preventDefault();
-        run();
-      }
-    });
-
-    INSTANCES[id] = function () {
-      busy = false;
-      interacted = false;
-      mountTs = Date.now();
-      field.value = "";
-      setState("idle", T[0], false);
-    };
-
-    if (isInsecure()) {
-      run();
-    } else if (mode !== "checkbox") {
-      run();
-    }
-
+    u.addEventListener("click", run);
+    u.addEventListener("keydown", e => { if (e && (e.key == "Enter" || e.key == " ")) { pv(e); run(); } });
+    I[id] = () => { B = 0; it = false; mt = N(); f.value = ""; ss("idle", T[0]); };
+    if (md != "checkbox") run();
     return id;
   }
 
-  var init = function () {
-    d.querySelectorAll("[data-wordyeah-challenge]").forEach(function (n) {
-      if (!n._wy) {
-        n._wy = 1;
-        render(n);
-      }
-    });
-  };
-
-  g.wordyeahChallenge = {
-    render: render,
-    reset: function (id) { if (INSTANCES[id]) INSTANCES[id](); },
-    solve: solve
-  };
-
-  if (d.readyState[0] === "l") d.addEventListener("DOMContentLoaded", init);
+  var init = () => d.querySelectorAll("[data-wordyeah-challenge]").forEach(n => n._wy || (n._wy = 1, render(n)));
+  g.wordyeahChallenge = { render, reset: id => I[id] && I[id](), solve, sha256: sha };
+  if (d.readyState[0] == "l") d.addEventListener("DOMContentLoaded", init);
   else init();
 })(window, document);

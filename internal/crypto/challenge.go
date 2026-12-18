@@ -125,16 +125,18 @@ type IssuedChallenge struct {
 
 // VerifyResult captures the outcome of cryptographic + PoW verification.
 type VerifyResult struct {
-	Valid       bool
-	Reason      string
-	ChallengeID string
-	Provider    string
-	Sitekey     string
-	Action      string
-	PayloadHash string
-	ReplayKey   string
-	ExpiresAt   int64
-	SolveMs     int64
+	Valid            bool
+	Reason           string
+	ChallengeID      string
+	Provider         string
+	Sitekey          string
+	Action           string
+	PayloadHash      string
+	ReplayKey        string
+	ExpiresAt        int64
+	SolveMs          int64
+	SolvedNumber     int64
+	SolvedDifficulty int
 }
 
 func isActionByte(c byte) bool {
@@ -1439,6 +1441,7 @@ func (s *Service) verifyAltchaParsed(sb *cryptoScratch, pt *parsedToken, expecte
 	}
 	res.ExpiresAt = meta.expires
 	res.SolveMs = pickSolveMs(pt.took, pt.solveMs, pt.elapsedMs)
+	res.SolvedNumber = number
 	res.ReplayKey = buildReplayKey("altcha:", challenge, signature)
 	return res
 }
@@ -1563,6 +1566,7 @@ func (s *Service) verifyCapParsed(sb *cryptoScratch, pt *parsedToken, expectedSi
 	}
 	res.ExpiresAt = expiresAt
 	res.SolveMs = pickSolveMs(pt.took, pt.solveMs, pt.elapsedMs)
+	res.SolvedDifficulty = int(difficulty)
 	res.ReplayKey = buildReplayKey("cap:", token, signature)
 	return res
 }

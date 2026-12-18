@@ -344,7 +344,7 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Atomically consume the challenge token so replays return timeout-or-duplicate.
-	ttl := time.Until(time.Unix(res.ExpiresAt, 0).UTC())
+	ttl := time.Unix(res.ExpiresAt, 0).UTC().Sub(now)
 	if ttl < time.Duration(sk.TTLSeconds)*time.Second {
 		ttl = time.Duration(sk.TTLSeconds) * time.Second
 	}
@@ -382,7 +382,20 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 	resp.PrincipalType = "human"
 	resp.AuthMethod = res.Provider
 
-	solveAnomaly := adaptive.IsSolveSpeedAnomalous(sk.Difficulty, solveMs)
+	solveAnomaly := false
+	switch res.Provider {
+	case wycrypto.ProviderAltcha:
+		// Lucky low ALTCHA numbers (< 500) can legitimately be solved in <8ms by real browsers.
+		if res.SolvedNumber >= 500 {
+			solveAnomaly = adaptive.IsSolveSpeedAnomalous(sk.Difficulty, solveMs)
+		}
+	default:
+		effDiff := sk.Difficulty
+		if res.SolvedDifficulty > 0 {
+			effDiff = res.SolvedDifficulty
+		}
+		solveAnomaly = adaptive.IsSolveSpeedAnomalous(effDiff, solveMs)
+	}
 	if solveAnomaly {
 		resp.SolveAnomaly = true
 		if rec := s.getUsage(); rec != nil {

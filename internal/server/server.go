@@ -481,7 +481,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	}
 	s.metrics.SetStoreDegraded(s.store != nil && strings.Contains(s.store.Name(), "+fallback"))
 	if s.autoPilot != nil {
-		st := s.autoPilot.Stats()
+		st := s.autoPilot.StatsAt(s.nowFunc())
 		s.metrics.SetAutoPilotCounts(st.ElevatedCount, st.UnderAttackCount)
 	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
@@ -648,15 +648,18 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	apDec := s.autoPilot.Evaluate(sk.Sitekey, decision.Difficulty, decision.MaxNumber, provider, sk.AutoPilotEnabled, now)
-	if apDec.Tier > 0 {
-		decision.Difficulty = apDec.Difficulty
-		decision.MaxNumber = apDec.MaxNumber
-		if apDec.Provider != "" {
-			provider = apDec.Provider
-		}
-		if apDec.Tier > decision.Tier {
-			decision.Tier = apDec.Tier
+	var apDec adaptive.AutoPilotDecision
+	if !decision.Whitelisted {
+		apDec = s.autoPilot.Evaluate(sk.Sitekey, decision.Difficulty, decision.MaxNumber, provider, sk.AutoPilotEnabled, now)
+		if apDec.Tier > 0 {
+			decision.Difficulty = apDec.Difficulty
+			decision.MaxNumber = apDec.MaxNumber
+			if apDec.Provider != "" {
+				provider = apDec.Provider
+			}
+			if apDec.Tier > decision.Tier {
+				decision.Tier = apDec.Tier
+			}
 		}
 	}
 
@@ -684,7 +687,9 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 
 	s.metrics.IncIssued()
 	s.metrics.IncIssueRiskTier(string(riskTier))
-	s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeIssued, 0, now)
+	if !decision.Whitelisted {
+		s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeIssued, 0, now)
+	}
 	if rec := s.getUsage(); rec != nil {
 		rec.RecordIssued(sk.Sitekey, now)
 	}

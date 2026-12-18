@@ -264,6 +264,7 @@ function createMockDom({ lang = "zh-CN", workerBehavior = "throw_csp", isSecureC
   let workerCreated = 0;
   let workerTerminated = 0;
   let workerRevoked = 0;
+  let workerErrorPrevented = 0;
   const blobRegistry = new Map();
   let blobSeq = 0;
 
@@ -276,8 +277,15 @@ function createMockDom({ lang = "zh-CN", workerBehavior = "throw_csp", isSecureC
       }
     }
     postMessage(data) {
+      if (workerBehavior === "silent_hang") {
+        // Mimics Safari/WebKit or sandboxed iframe CSP silently blocking blob: Worker
+        return;
+      }
       if (workerBehavior === "error_event" && this.onerror) {
-        setTimeout(() => this.onerror(new Error("worker failed")), 0);
+        setTimeout(() => this.onerror({
+          message: "worker failed",
+          preventDefault: () => { workerErrorPrevented++; }
+        }), 0);
         return;
       }
       if (workerBehavior === "execute") {
@@ -353,7 +361,7 @@ function createMockDom({ lang = "zh-CN", workerBehavior = "throw_csp", isSecureC
     makeEl,
     headChildren,
     getPassiveOpts: () => recordedPassiveOpts,
-    getWorkerStats: () => ({ workerCreated, workerTerminated, workerRevoked })
+    getWorkerStats: () => ({ workerCreated, workerTerminated, workerRevoked, workerErrorPrevented })
   };
 }
 
@@ -791,23 +799,37 @@ async function runRuntimeTests(src, label, { isMin = false } = {}) {
   assert.equal(issuedBodies.length, 3);
   assert.equal("action" in issuedBodies[2], false, "Empty sanitized action must omit action key from issue body");
 
-  // 5. Insecure context (non-HTTPS / missing crypto.subtle) handling
-  if (!isMin) {
-    const envHttp = createMockDom({ lang: "en-US", isSecureContext: false, hasCrypto: false });
-    vm.runInNewContext(src, envHttp.sandbox);
-    const elHttp = envHttp.makeEl("div", {
-      "data-sitekey": "pk_http",
-      "data-lang": "en",
-      "data-mode": "checkbox"
-    });
-    let httpDegraded = null;
-    elHttp.addEventListener("wordyeah:degraded", (ev) => { httpDegraded = ev.detail; });
-    envHttp.sandbox.wordyeahChallenge.render(elHttp);
-    await new Promise((r) => setTimeout(r, 20));
-    assert.equal(httpDegraded && httpDegraded.reason, "insecure_context", "Insecure context must emit wordyeah:degraded with reason=insecure_context");
-    assert.equal(httpDegraded && httpDegraded.sitekey, "pk_http");
-    assert.equal(elHttp.firstChild.getAttribute("s"), "dg");
-    assert.ok(elHttp.firstChild.firstChild.lastChild.textContent.includes("HTTPS"), "Insecure context must show friendly HTTPS message");
+  // 5. Silent CSP Blob Worker block fallback (P1-9) & w.onerror preventDefault()
+  {
+    const envHang = createMockDom({ lang: "en-US", workerBehavior: "silent_hang" });
+    vm.runInNewContext(src, envHang.sandbox);
+    const t0 = Date.now();
+    const hangTok = await envHang.sandbox.wordyeahChallenge.solve({
+      provider: "altcha",
+      algorithm: "SHA-256",
+      salt,
+      challenge: challengeHex,
+      maxnumber: 1000,
+      signature: "sig-hang-1"
+    }, { timeoutMs: 2500 });
+    const hangMs = Date.now() - t0;
+    assert.equal(JSON.parse(Buffer.from(hangTok, "base64").toString("utf8")).number, answer, "Silent-hang worker must fall back to main thread and solve");
+    assert.ok(hangMs < 1500, `Silent-hang fallback took too long (${hangMs}ms)`);
+    assert.ok(envHang.getWorkerStats().workerTerminated >= 1, "Hung worker must be terminated on fallback");
+    assert.ok(envHang.getWorkerStats().workerRevoked >= 1, "Hung worker Blob URL must be revoked");
+
+    const envErrPrevent = createMockDom({ lang: "en-US", workerBehavior: "error_event" });
+    vm.runInNewContext(src, envErrPrevent.sandbox);
+    const errTok = await envErrPrevent.sandbox.wordyeahChallenge.solve({
+      provider: "altcha",
+      algorithm: "SHA-256",
+      salt,
+      challenge: challengeHex,
+      maxnumber: 1000,
+      signature: "sig-err-prevent"
+    }, { timeoutMs: 2500 });
+    assert.equal(JSON.parse(Buffer.from(errTok, "base64").toString("utf8")).number, answer);
+    assert.ok(envErrPrevent.getWorkerStats().workerErrorPrevented >= 1, "worker.onerror must call e.preventDefault()");
   }
 
   // 6. wordyeah-pow-v2 multi-worker parallel solver + CSP fallback + E2E hidden token payload verification
@@ -901,9 +923,22 @@ async function runRuntimeTests(src, label, { isMin = false } = {}) {
   assert.equal(v2E2EStats.workerTerminated, 3, "All 3 workers must be terminated");
   assert.equal(v2E2EStats.workerRevoked, 1, "Shared Blob URL must be revoked");
 
-  if (isMin) {
-    // 7. Pure-JS RFC-6234 SHA-256 bit-for-bit verification against Node crypto
-    assert.equal(typeof api.sha256, "function", "Min widget must expose pure-JS sha256");
+  // 6d. PoW v2 silent CSP worker hang falls back to main thread cleanly
+  {
+    const envV2Hang = createMockDom({ lang: "en-US", workerBehavior: "silent_hang", hardwareConcurrency: 2 });
+    vm.runInNewContext(src, envV2Hang.sandbox);
+    const v2HangTok = await envV2Hang.sandbox.wordyeahChallenge.solve(
+      { provider: "wordyeah-pow-v2", ...v2Payload },
+      { timeoutMs: 2500 }
+    );
+    const v2HangDec = JSON.parse(Buffer.from(v2HangTok, "base64").toString("utf8"));
+    assert.deepEqual(v2HangDec.solutions, v2Answers, "PoW v2 silent-hang worker pool must fall back to main thread");
+    assert.equal(envV2Hang.getWorkerStats().workerTerminated, 2, "All hung PoW v2 workers must be terminated");
+  }
+
+  // 7. Pure-JS RFC-6234 SHA-256 bit-for-bit verification against Node crypto (both .js and .min.js)
+  {
+    assert.equal(typeof api.sha256, "function", `${label} must expose pure-JS sha256`);
     const shaVectors = [
       "",
       "abc",

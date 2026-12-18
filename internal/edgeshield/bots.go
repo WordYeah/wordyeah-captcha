@@ -40,6 +40,7 @@ func buildOfficialBotProfiles() []botProfile {
 			prefixes: mustParsePrefixes([]string{
 				"66.249.64.0/19", "64.233.160.0/19", "72.14.192.0/18",
 				"209.85.128.0/17", "192.178.4.0/22", "34.100.182.96/28", "34.101.50.144/28",
+				"2001:4860:4801::/48",
 			}),
 		},
 		{
@@ -48,12 +49,13 @@ func buildOfficialBotProfiles() []botProfile {
 			prefixes: mustParsePrefixes([]string{
 				"40.77.167.0/24", "40.77.188.0/22", "40.77.202.0/24",
 				"157.55.39.0/24", "207.46.13.0/24", "52.167.144.0/24", "13.66.139.0/24",
+				"2620:1ec:c11::/48", "2a01:111:f403::/48",
 			}),
 		},
 		{
 			name:     "applebot",
 			markers:  []string{"applebot"},
-			prefixes: mustParsePrefixes([]string{"17.0.0.0/8"}),
+			prefixes: mustParsePrefixes([]string{"17.0.0.0/8", "2620:149:a44::/48"}),
 		},
 		{
 			name:    "baiduspider",
@@ -61,6 +63,7 @@ func buildOfficialBotProfiles() []botProfile {
 			prefixes: mustParsePrefixes([]string{
 				"180.76.15.0/24", "180.76.5.0/24", "180.76.6.0/24",
 				"220.181.108.0/24", "220.181.51.0/24", "116.179.32.0/21", "123.125.71.0/24",
+				"2400:da00::/32",
 			}),
 		},
 		{
@@ -79,6 +82,7 @@ func buildOfficialBotProfiles() []botProfile {
 			prefixes: mustParsePrefixes([]string{
 				"5.255.253.0/24", "77.88.5.0/24", "87.250.224.0/24",
 				"95.108.213.0/24", "141.8.142.0/24", "213.180.203.0/24",
+				"2a02:6b8::/32",
 			}),
 		},
 		{

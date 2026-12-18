@@ -79,10 +79,12 @@ func (s *Server) SetPrivacyPassVerifier(v *privacypass.Verifier) {
 }
 
 func hasPrivateTokenAuthHeader(authHeader string) bool {
-	if len(authHeader) < len(privacypass.AuthScheme)+1 {
+	trimmed := strings.TrimSpace(authHeader)
+	if len(trimmed) < len(privacypass.AuthScheme)+1 {
 		return false
 	}
-	return strings.Contains(strings.ToLower(authHeader), "privatetoken")
+	lower := strings.ToLower(trimmed)
+	return strings.HasPrefix(lower, "privatetoken ") || strings.HasPrefix(lower, "privatetoken\t")
 }
 
 func (s *Server) handleVerifyPrivacyPass(w http.ResponseWriter, r *http.Request, sk config.SitekeyConfig, authHeader, expectedAction string, now time.Time) {

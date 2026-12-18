@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
@@ -235,5 +236,88 @@ func TestSecurityRegressionsWYCP0P1(t *testing.T) {
 		if resp2.Success || resp2.Reason != "replayed" {
 			t.Fatalf("expected replayed RFC 9421 rejection, got %+v", resp2)
 		}
+	}
+}
+
+func TestWhitelistedIPSkipsAutoPilotAndAltchaLuckyLowNumberNoAnomaly(t *testing.T) {
+	cfg := &config.Config{
+		HMACSecret:     "test-hmac-whitelist-lucky-32bytes",
+		TrustedProxies: []string{"127.0.0.1"},
+		IPWhitelist:    []string{"203.0.113.77"},
+		Sitekeys: []config.SitekeyConfig{
+			{
+				Sitekey:            "wy_wl_lucky",
+				Secret:             "sec_wl_lucky",
+				Provider:           wycrypto.ProviderAltcha,
+				AllowedOrigins:     []string{"https://example.com"},
+				MaxNumber:          100, // guarantees solved number < 500
+				Difficulty:         4,
+				TTLSeconds:         120,
+				RateLimitPerMinute: 120,
+				AutoPilotEnabled:   true,
+			},
+		},
+	}
+	if err := cfg.Finalize(); err != nil {
+		t.Fatalf("Finalize: %v", err)
+	}
+	kr, err := wycrypto.NewKeyRing(cfg.HMACSecret, nil)
+	if err != nil {
+		t.Fatalf("NewKeyRing: %v", err)
+	}
+	srv := New(cfg, wycrypto.NewService(kr), store.NewMemoryStore(5*time.Minute), adaptive.NewLimiter(), metrics.NewRegistry())
+	fixedNow := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	srv.nowFunc = func() time.Time { return fixedNow }
+
+	// Push sitekey into AutoPilot under_attack state.
+	for i := 0; i < 50; i++ {
+		srv.autoPilot.Record("wy_wl_lucky", adaptive.OutcomeRejected, 50, fixedNow.Add(time.Duration(i%30)*time.Second))
+	}
+
+	// Whitelisted IP must NOT be escalated by AutoPilot (stays altcha-sha256-v1, MaxNumber=100, Tier=0).
+	req := httptest.NewRequest(http.MethodPost, "/v1/public/challenge/issue", strings.NewReader(`{"sitekey":"wy_wl_lucky"}`))
+	req.RemoteAddr = "127.0.0.1:45001"
+	req.Header.Set("X-Forwarded-For", "203.0.113.77")
+	req.Header.Set("Origin", "https://example.com")
+	req.Header.Set("User-Agent", "Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36")
+	req.Header.Set("Accept", "application/json")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("issue status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var issued map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &issued); err != nil {
+		t.Fatalf("unmarshal issued: %v", err)
+	}
+	if issued["provider"] != wycrypto.ProviderAltcha {
+		t.Fatalf("whitelisted IP must stay on baseline provider %s, got %v", wycrypto.ProviderAltcha, issued["provider"])
+	}
+	ch := issued["challenge"].(map[string]any)
+	if int(ch["maxnumber"].(float64)) != 100 {
+		t.Fatalf("whitelisted IP must keep baseline maxnumber=100, got %v", ch["maxnumber"])
+	}
+
+	// Solve the lucky low-number (< 500) ALTCHA challenge with solve_ms=2 -> must NOT trigger solve_anomaly!
+	tok := solveAltchaChallenge(t, ch)
+	vBody, _ := json.Marshal(map[string]any{
+		"secret":   "sec_wl_lucky",
+		"response": tok,
+		"remoteip": "198.51.100.20",
+		"solve_ms": 2,
+	})
+	vReq := httptest.NewRequest(http.MethodPost, "/v1/siteverify", bytes.NewReader(vBody))
+	vReq.Header.Set("Content-Type", "application/json")
+	vRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(vRec, vReq)
+	var vResp verifyResponse
+	if err := json.Unmarshal(vRec.Body.Bytes(), &vResp); err != nil {
+		t.Fatalf("decode verifyResponse: %v", err)
+	}
+	if !vResp.Success || vResp.SolveAnomaly {
+		t.Fatalf("lucky low ALTCHA number (<500) must succeed with solve_anomaly=false, got %+v", vResp)
+	}
+	if boost := srv.FeedbackStore().RiskBoost(parseRemotePeerAddr("198.51.100.99:1234"), fixedNow); boost != 0 {
+		t.Fatalf("lucky low ALTCHA number must not penalize /24 subnet, got boost=%d", boost)
 	}
 }

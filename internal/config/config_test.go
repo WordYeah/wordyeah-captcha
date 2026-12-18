@@ -95,6 +95,13 @@ func TestIsOriginAllowedStrict(t *testing.T) {
 		{"null origin rejected", "null", "", false},
 		{"exact host via referer", "", "https://app.test.local/form", true},
 		{"empty origin and referer", "", "", false},
+		// P0-5: malformed short scheme-only Origin/Referer must never panic
+		{"scheme-only http:", "http:", "", false},
+		{"scheme-only https:", "https:", "", false},
+		{"truncated referer http:/", "", "http:/", false},
+		{"empty host http://", "http://", "", false},
+		{"empty host https://", "https://", "", false},
+		{"uppercase scheme-only HTTP:", "HTTP:", "", false},
 	}
 
 	for _, tc := range cases {
@@ -103,6 +110,8 @@ func TestIsOriginAllowedStrict(t *testing.T) {
 			if got != tc.want {
 				t.Fatalf("IsOriginAllowed(%q, %q) = %v, want %v", tc.origin, tc.referer, got, tc.want)
 			}
+			// Also ensure IsOriginBlocked never panics on malformed origins.
+			_ = IsOriginBlocked([]string{"evil.example"}, tc.origin, tc.referer)
 		})
 	}
 }

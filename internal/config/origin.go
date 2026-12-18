@@ -196,6 +196,9 @@ func parseStrictOriginURL(raw string) (*url.URL, error) {
 	if scheme != "http" && scheme != "https" {
 		return nil, url.InvalidHostError(raw)
 	}
+	if len(raw) < len(scheme)+3 || raw[len(scheme):len(scheme)+3] != "://" {
+		return nil, url.InvalidHostError(raw)
+	}
 	// Reject userinfo spoofing such as https://allowed.com@evil.com
 	rest := raw[len(scheme)+3:]
 	authority := rest

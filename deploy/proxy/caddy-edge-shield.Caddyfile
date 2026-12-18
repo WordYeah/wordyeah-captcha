@@ -1,12 +1,13 @@
 # WordYeah Go-Native Risk-Driven Edge Shield for Caddy 2 (zero OpenResty / zero extra daemon)
 # Protects HTML routes while passing static assets, verified search bots, and RFC 9421 AI Agents.
+# Non-GET/HEAD (e.g. POST) and AJAX/JSON requests receive structured HTTP 403 JSON instead of 405/HTML.
 
 example.com {
     handle /_wy_edge/pass {
         reverse_proxy 127.0.0.1:16091 {
             rewrite /v1/edge/pass
             header_up X-Original-Host {host}
-            header_up X-Forwarded-Proto https
+            header_up X-Forwarded-Proto {scheme}
         }
     }
 
@@ -22,13 +23,23 @@ example.com {
             header_up X-Original-URI {uri}
             header_up X-Original-Host {host}
             header_up X-Original-Method {method}
+            header_up X-Original-Protocol {http.request.proto}
+            header_up X-Forwarded-Proto {scheme}
             header_up X-SSL-Protocol {tls_protocol}
+            header_up -X-SSL-JA4
+            header_up -X-WordYeah-ASN-Risk
             @unauth status 401
             handle_response @unauth {
                 reverse_proxy 127.0.0.1:16091 {
                     rewrite /v1/edge/challenge?pass_endpoint=/_wy_edge/pass&difficulty=4
+                    header_up X-Original-URI {uri}
                     header_up X-Original-Host {host}
+                    header_up X-Original-Method {method}
+                    header_up X-Original-Protocol {http.request.proto}
+                    header_up X-Forwarded-Proto {scheme}
                     header_up X-SSL-Protocol {tls_protocol}
+                    header_up -X-SSL-JA4
+                    header_up -X-WordYeah-ASN-Risk
                 }
             }
         }
