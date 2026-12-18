@@ -374,14 +374,16 @@ func (a *AutoPilot) Evaluate(sitekey string, baseDifficulty int, baseMaxNumber i
 	effMax := baseMaxNumber
 	stateName := StateElevated
 
+	diffCap := maxInt(a.cfg.MaxDifficulty, baseDifficulty)
+	maxNumCap := maxInt(a.cfg.MaxNumberCap, baseMaxNumber)
 	if tier == 1 {
-		effDiff = minInt(a.cfg.MaxDifficulty, baseDifficulty+1)
-		effMax = minInt(a.cfg.MaxNumberCap, maxInt(baseMaxNumber, RiskElevatedMaxNumber))
+		effDiff = minInt(diffCap, baseDifficulty+1)
+		effMax = minInt(maxNumCap, maxInt(baseMaxNumber, RiskElevatedMaxNumber))
 		stateName = StateElevated
 	} else {
 		tier = 2
-		effDiff = minInt(a.cfg.MaxDifficulty, baseDifficulty+2)
-		effMax = minInt(a.cfg.MaxNumberCap, maxInt(baseMaxNumber, RiskHighMaxNumber))
+		effDiff = minInt(diffCap, baseDifficulty+2)
+		effMax = minInt(maxNumCap, maxInt(baseMaxNumber, RiskHighMaxNumber))
 		stateName = StateUnderAttack
 	}
 
@@ -396,18 +398,34 @@ func (a *AutoPilot) Evaluate(sitekey string, baseDifficulty int, baseMaxNumber i
 	}
 }
 
-// Stats returns a snapshot of tracked sitekeys, elevated/under_attack counts, and per-site summaries.
+// Stats returns a snapshot of tracked sitekeys as of time.Now().UTC(), decaying
+// idle sites so /metrics does not report stale elevated or under_attack pressure.
 func (a *AutoPilot) Stats() AutoPilotStats {
+	return a.StatsAt(time.Now().UTC())
+}
+
+// StatsAt returns a point-in-time snapshot of tracked sitekeys as of now, advancing
+// idle windows and cooldown recovery timers before reading each site's state.
+func (a *AutoPilot) StatsAt(now time.Time) AutoPilotStats {
 	out := AutoPilotStats{
 		Sites: make(map[string]SitekeySummary),
 	}
 	if a == nil {
 		return out
 	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowNs := now.UnixNano()
+	curWin := a.bucketStart(now.Unix())
 	for i := range a.shards {
 		s := &a.shards[i]
 		s.mu.Lock()
 		for k, st := range s.entries {
+			if nowNs >= st.lastSeenNs {
+				a.advanceWindowLocked(st, curWin, nowNs)
+				a.updateStateLocked(st, nowNs)
+			}
 			out.TrackedSitekeys++
 			switch st.tier {
 			case 1:
@@ -496,9 +514,12 @@ func (a *AutoPilot) advanceWindowLocked(st *siteTrafficState, curWin int64, nowN
 
 	// If the finished bucket was calm while escalated and calmSince wasn't started yet,
 	// anchor calmSince at the end of that finished bucket.
+	// Likewise, if there are one or more completely empty gap buckets after a non-calm
+	// bucket, the site has been idle (calm) since the start of the first empty gap bucket.
+	gapBuckets := elapsedBuckets - 1
 	if st.tier > 0 && st.calmSinceNs == 0 {
 		finishedCalm := (samples == 0) || (winAnomaly < a.cfg.RecoveryAnomalyThreshold)
-		if finishedCalm {
+		if finishedCalm || gapBuckets > 0 {
 			finishedEndNs := (st.windowStartUnix + a.bucketSec) * int64(time.Second)
 			if finishedEndNs > nowNs {
 				finishedEndNs = nowNs
@@ -508,7 +529,6 @@ func (a *AutoPilot) advanceWindowLocked(st *siteTrafficState, curWin int64, nowN
 	}
 
 	// 2. Apply exponential decay for any additional completely empty gap buckets.
-	gapBuckets := elapsedBuckets - 1
 	if gapBuckets > 0 && st.hasEWMA {
 		if gapBuckets > maxDecayGapWindows {
 			gapBuckets = maxDecayGapWindows

@@ -387,6 +387,9 @@ local function parse_ipv4(ip)
 end
 
 function M.ip_matches_cidr(ip, cidr)
+    if has_bot_verify and bot_verify_mod and bot_verify_mod.ip_matches_cidr then
+        return bot_verify_mod.ip_matches_cidr(ip, cidr)
+    end
     if type(ip) ~= "string" or type(cidr) ~= "string" then
         return false
     end
@@ -601,7 +604,10 @@ function M.detect_agent_auth(headers, ctx)
 
     local cache_key = nil
     if agent_method == "agent_passport" and cache_ttl > 0 and shared_dict and shared_dict.get then
-        cache_key = "agent_ok:ap:" .. M.sha256_hex(credential)
+        local vars = ctx.var or (n and n.var) or {}
+        local scope_host = lower(trim(tostring(ctx.host or vars.host or get_header(headers, "Host") or "")))
+        local scope_sitekey = trim(tostring(ctx.sitekey or ""))
+        cache_key = "agent_ok:ap:" .. M.sha256_hex(scope_host .. "\0" .. scope_sitekey .. "\0" .. credential)
         local ok_get, cached = pcall(shared_dict.get, shared_dict, cache_key)
         if ok_get and (cached == true or cached == 1) then
             return true, agent_method
@@ -860,9 +866,16 @@ function M.compute_edge_risk(ctx)
 
     local ja4 = ctx.ja4
     if ja4 == nil then
-        ja4 = vars.ssl_ja4 or vars.http_ssl_ja4 or vars.wordyeah_ja4 or vars.ja4 or get_header(headers, "X-SSL-JA4") or ""
-        if ja4 == "" and has_ja4 and ja4_mod and ja4_mod.get_captured_ja4 then
+        -- Prioritize trusted TLS ClientHello memory capture over server vars;
+        -- ignore client-spoofable headers (vars.http_ssl_ja4 / X-SSL-JA4) unless explicitly opted in.
+        if has_ja4 and ja4_mod and ja4_mod.get_captured_ja4 then
             ja4 = ja4_mod.get_captured_ja4({ ngx = n, shared_dict = ctx.shared_dict })
+        end
+        if ja4 == nil or ja4 == "" then
+            ja4 = vars.ssl_ja4 or vars.wordyeah_ja4 or vars.ja4 or ""
+        end
+        if (ja4 == nil or ja4 == "") and ctx.trust_ja4_header == true then
+            ja4 = vars.http_ssl_ja4 or get_header(headers, "X-SSL-JA4") or ""
         end
     end
     ja4 = trim(tostring(ja4 or ""))
@@ -996,12 +1009,28 @@ function M.verify_pow(nonce, solution, difficulty)
     if type(nonce) ~= "string" or nonce == "" then
         return false
     end
-    local sol_num = tonumber(solution)
-    if not sol_num or sol_num < 0 or sol_num ~= floor(sol_num) then
+    local sol_str
+    if type(solution) == "number" then
+        if solution ~= solution or solution == math.huge or solution == -math.huge
+            or solution < 0 or solution ~= floor(solution) or solution > 9007199254740991 then
+            return false
+        end
+        sol_str = format("%.0f", solution)
+    elseif type(solution) == "string" then
+        local trimmed = trim(solution)
+        if not match(trimmed, "^%d+$") or #trimmed > 16 then
+            return false
+        end
+        local sol_num = tonumber(trimmed)
+        if not sol_num or sol_num ~= sol_num or sol_num == math.huge or sol_num < 0 or sol_num ~= floor(sol_num) then
+            return false
+        end
+        sol_str = format("%.0f", sol_num)
+    else
         return false
     end
     local diff = clamp_difficulty(difficulty)
-    local digest = M.sha256_hex(nonce .. ":" .. tostring(sol_num))
+    local digest = M.sha256_hex(nonce .. ":" .. sol_str)
     return sub(digest, 1, diff) == rep("0", diff)
 end
 
@@ -1099,16 +1128,43 @@ local function is_path_protected(uri, opts)
     return false
 end
 
-local function check_bypass(uri, remote_addr, ua, opts)
-    local ext_map = opts.bypass_extensions or M.DEFAULT_BYPASS_EXTENSIONS
-    if has_bypass_extension(uri, ext_map) then
-        return true, "bypass_static_asset"
+local function has_traversal_or_encoded_dots(uri)
+    local clean = match(uri, "^([^?#]+)") or uri
+    local low = lower(clean)
+    if find(low, "\\", 1, true) or find(low, "%5c", 1, true) or find(low, "%2e", 1, true) or find(low, "%00", 1, true) then
+        return true
     end
+    for seg in gmatch(clean, "[^/]+") do
+        if seg == ".." or seg == "." then
+            return true
+        end
+    end
+    return false
+end
 
-    local prefixes = opts.bypass_prefixes or M.DEFAULT_BYPASS_PREFIXES
-    for i = 1, #prefixes do
-        if starts_with(uri, prefixes[i]) then
-            return true, "bypass_prefix"
+local function match_bypass_prefix_strict(clean_uri, prefix)
+    if type(prefix) ~= "string" or prefix == "" then
+        return false
+    end
+    if sub(prefix, -1) == "/" then
+        return starts_with(clean_uri, prefix)
+    end
+    return clean_uri == prefix or starts_with(clean_uri, prefix .. "/")
+end
+
+local function check_bypass(uri, remote_addr, ua, opts)
+    local clean_uri = match(uri, "^([^?#]+)") or uri
+    if not has_traversal_or_encoded_dots(clean_uri) then
+        local ext_map = opts.bypass_extensions or M.DEFAULT_BYPASS_EXTENSIONS
+        if has_bypass_extension(clean_uri, ext_map) then
+            return true, "bypass_static_asset"
+        end
+
+        local prefixes = opts.bypass_prefixes or M.DEFAULT_BYPASS_PREFIXES
+        for i = 1, #prefixes do
+            if match_bypass_prefix_strict(clean_uri, prefixes[i]) then
+                return true, "bypass_prefix"
+            end
         end
     end
 
@@ -1239,6 +1295,26 @@ function M.enforce_edge_clearance(opts)
         return { allowed = true, reason = "unprotected_path" }
     end
 
+    -- 2a. Fast-path clearance cookie verification BEFORE risk scoring (~0.05ms)
+    --     so already-cleared visitors never pay JA4/rDNS/risk scoring overhead.
+    local secret = opts.secret
+    local cookie_name = opts.cookie_name or "wy_edge_clearance"
+    local cookie_val = vars["cookie_" .. cookie_name]
+    if not cookie_val or cookie_val == "" then
+        local cookies = parse_cookies(get_header(headers, "Cookie"))
+        cookie_val = cookies[cookie_name]
+    end
+    local now = now_sec(n)
+    local binding = get_binding(vars, opts)
+    local clearance_ttl = tonumber(opts.clearance_ttl) or 1800
+
+    if type(secret) == "string" and secret ~= "" and cookie_val and cookie_val ~= "" then
+        local ok = M.verify_clearance_cookie(cookie_val, secret, now, binding, clearance_ttl)
+        if ok then
+            return { allowed = true, reason = "valid_clearance" }
+        end
+    end
+
     -- 2b. Risk-driven gate mode: zero friction for low-risk human browsers;
     --     only high-risk traffic or under_attack escalates to dynamic-difficulty PoW.
     local dynamic_diff = nil
@@ -1251,6 +1327,7 @@ function M.enforce_edge_clearance(opts)
             ua = ua,
             remote_addr = remote_addr,
             ja4 = opts.ja4,
+            trust_ja4_header = opts.trust_ja4_header,
             asn = opts.asn,
             asn_risk = opts.asn_risk,
             asn_var = opts.asn_var,
@@ -1284,32 +1361,12 @@ function M.enforce_edge_clearance(opts)
         return { allowed = true, reason = "fail_open_no_shared_dict" }
     end
 
-    local secret = opts.secret
     if type(secret) ~= "string" or secret == "" then
         log_msg(n, "WARN", "edge shield HMAC secret is not configured; failing open")
         return { allowed = true, reason = "fail_open_no_secret" }
     end
 
-    -- 4. Verify existing clearance cookie (~0.05ms fast path).
-    local cookie_name = opts.cookie_name or "wy_edge_clearance"
-    local cookie_val = vars["cookie_" .. cookie_name]
-    if not cookie_val or cookie_val == "" then
-        local cookies = parse_cookies(get_header(headers, "Cookie"))
-        cookie_val = cookies[cookie_name]
-    end
-
-    local now = now_sec(n)
-    local binding = get_binding(vars, opts)
-    local clearance_ttl = tonumber(opts.clearance_ttl) or 1800
-
-    if cookie_val and cookie_val ~= "" then
-        local ok = M.verify_clearance_cookie(cookie_val, secret, now, binding, clearance_ttl)
-        if ok then
-            return { allowed = true, reason = "valid_clearance" }
-        end
-    end
-
-    -- 5. Cookie missing/expired/invalid: issue self-contained PoW interstitial.
+    -- 4. Cookie missing/expired/invalid: issue self-contained PoW interstitial.
     local difficulty = dynamic_diff or clamp_difficulty(opts.pow_difficulty or 4)
     local challenge_ttl = tonumber(opts.challenge_ttl) or 120
     local challenge_exp = now + challenge_ttl

@@ -202,10 +202,48 @@ func TestAutoPilotDisabledRespectsBaseline(t *testing.T) {
 	if dec.Difficulty != 4 || dec.MaxNumber != 50000 || dec.Provider != ProviderAltchaV1 {
 		t.Fatalf("disabled autopilot altered baseline: %+v", dec)
 	}
-	// Passively observed stats should still reflect the recorded traffic.
-	stats := ap.Stats()
+	// Passively observed stats at current timestamp should still reflect the recorded traffic.
+	stats := ap.StatsAt(base.Add(55 * time.Second))
 	if stats.TrackedSitekeys != 1 || stats.UnderAttackCount != 1 {
-		t.Fatalf("expected passive observation in Stats(), got %+v", stats)
+		t.Fatalf("expected passive observation in StatsAt(), got %+v", stats)
+	}
+}
+
+func TestAutoPilotNeverDowngradesHighBaselineAndDecaysIdleStats(t *testing.T) {
+	ap := NewAutoPilot(AutoPilotConfig{
+		BucketWindow: time.Minute,
+		Cooldown:     15 * time.Minute,
+	})
+	base := time.Date(2026, 12, 5, 3, 0, 0, 0, time.UTC)
+
+	// Push sitekey into elevated (tier 1) then under_attack (tier 2).
+	for i := 0; i < 15; i++ {
+		ap.Record("high-base-site", OutcomeVerified, 200, base.Add(time.Duration(i)*time.Second))
+	}
+	for i := 0; i < 10; i++ {
+		ap.Record("high-base-site", OutcomeRejected, 80, base.Add(time.Duration(15+i)*time.Second))
+	}
+	dec1 := ap.Evaluate("high-base-site", 7, 2000000, ProviderAltchaV1, true, base.Add(30*time.Second))
+	if dec1.Tier != 1 || dec1.Difficulty != 7 || dec1.MaxNumber != 2000000 {
+		t.Fatalf("tier 1 must never downgrade high baseline (7, 2000000), got %+v", dec1)
+	}
+
+	for i := 0; i < 40; i++ {
+		ap.Record("high-base-site", OutcomeRejected, 80, base.Add(time.Duration(31+i%20)*time.Second))
+	}
+	dec2 := ap.Evaluate("high-base-site", 7, 2000000, ProviderAltchaV1, true, base.Add(55*time.Second))
+	if dec2.Tier != 2 || dec2.Difficulty != 7 || dec2.MaxNumber != 2000000 {
+		t.Fatalf("tier 2 must never downgrade high baseline (7, 2000000), got %+v", dec2)
+	}
+
+	// Idle site must decay in StatsAt after 1x cooldown (under_attack -> elevated) and 2x cooldown (-> normal).
+	midStats := ap.StatsAt(base.Add(17 * time.Minute))
+	if midStats.UnderAttackCount != 0 || midStats.ElevatedCount != 1 {
+		t.Fatalf("expected idle site to step down to elevated after 1x cooldown, got %+v", midStats)
+	}
+	idleStats := ap.StatsAt(base.Add(35 * time.Minute))
+	if idleStats.UnderAttackCount != 0 || idleStats.ElevatedCount != 0 || idleStats.Sites["high-base-site"].State != StateNormal {
+		t.Fatalf("expected idle site to decay back to normal in StatsAt, got %+v", idleStats)
 	}
 }
 

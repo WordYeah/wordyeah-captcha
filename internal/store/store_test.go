@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -729,5 +730,52 @@ func BenchmarkRedisStoreL1ReplayHit(b *testing.B) {
 	b.StopTimer()
 	if got := srv.setCalls.Load(); got != 1 {
 		b.Fatalf("expected exactly 1 Redis SET call during L1 benchmark, got %d", got)
+	}
+}
+
+func TestFileStoreCompactErrorKeepsFileOpen(t *testing.T) {
+	dir := t.TempDir()
+	journalPath := dir + "/replay.journal"
+	fs, err := NewFileStore(journalPath, time.Hour)
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	defer fs.Close()
+
+	if ok, err := fs.Consume(context.Background(), "k1", 5*time.Minute); err != nil || !ok {
+		t.Fatalf("Consume k1: ok=%v err=%v", ok, err)
+	}
+	if err := fs.flushPending(); err != nil {
+		t.Fatalf("flushPending before compact: %v", err)
+	}
+
+	// Simulate os.Rename failure by replacing f.path with a non-empty directory so Rename fails,
+	// while ensuring f.file remains open and valid afterwards.
+	origPath := fs.path
+	badTarget := dir + "/nonempty_dir"
+	if err := os.Mkdir(badTarget, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(badTarget+"/keep", []byte("x"), 0o600); err != nil {
+		t.Fatalf("writeFile: %v", err)
+	}
+	fs.ioMu.Lock()
+	fs.path = badTarget
+	fs.ioMu.Unlock()
+
+	if err := fs.Compact(); err == nil {
+		t.Fatalf("expected Compact error when renaming over non-empty directory")
+	}
+
+	// Restore path and confirm f.file was NOT closed and subsequent flushes still succeed!
+	fs.ioMu.Lock()
+	fs.path = origPath
+	fs.ioMu.Unlock()
+
+	if ok, err := fs.Consume(context.Background(), "k2", 5*time.Minute); err != nil || !ok {
+		t.Fatalf("Consume k2 after failed compact: ok=%v err=%v", ok, err)
+	}
+	if err := fs.flushPending(); err != nil {
+		t.Fatalf("expected f.file to remain open and writable after Compact error, got: %v", err)
 	}
 }

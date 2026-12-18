@@ -6,7 +6,10 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"net"
 	"net/netip"
+	"net/url"
+	"path"
 	"strconv"
 	"strings"
 )
@@ -16,6 +19,7 @@ const (
 	DefaultThreshold  = 35
 	DefaultDifficulty = 4
 	DefaultCookieTTL  = 1800
+	MaxCookieTTL      = 1800
 	DefaultTokenTTL   = 120
 )
 
@@ -75,29 +79,101 @@ type RiskReport struct {
 	Bot     BotCheckResult
 }
 
+func hasDotSegment(p string) bool {
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." || seg == "." {
+			return true
+		}
+	}
+	return false
+}
+
+func hasPathTraversalOrUnsafeEncoding(rawPath string) bool {
+	if rawPath == "" {
+		return false
+	}
+	lowerRaw := strings.ToLower(rawPath)
+	if strings.Contains(lowerRaw, "\\") ||
+		strings.Contains(lowerRaw, "%5c") ||
+		strings.Contains(lowerRaw, "%2e") ||
+		strings.Contains(lowerRaw, "%00") ||
+		strings.ContainsRune(rawPath, '\x00') {
+		return true
+	}
+	if hasDotSegment(rawPath) {
+		return true
+	}
+	unesc, err := url.PathUnescape(rawPath)
+	if err != nil {
+		return true
+	}
+	if strings.Contains(unesc, "\\") || strings.ContainsRune(unesc, '\x00') || hasDotSegment(unesc) {
+		return true
+	}
+	// Guard against double-encoded traversal (e.g. %252e%252e).
+	if strings.Contains(strings.ToLower(unesc), "%2e") || strings.Contains(strings.ToLower(unesc), "%5c") {
+		return true
+	}
+	return false
+}
+
+func matchBypassPrefixStrict(cleanPath, prefix string) bool {
+	p := strings.TrimSpace(prefix)
+	if p == "" {
+		return false
+	}
+	// Directory prefixes ending with "/" must match that exact directory prefix.
+	if strings.HasSuffix(p, "/") {
+		return strings.HasPrefix(cleanPath, p)
+	}
+	// Exact file-like routes (e.g. /llms.txt, /robots.txt, /favicon.ico, /skill.md)
+	// must match exact path only (after query string stripping), never /llms.txt.bak or /llms.txt/x.
+	lastSlash := strings.LastIndexByte(p, '/')
+	lastSeg := p[lastSlash+1:]
+	if strings.ContainsRune(lastSeg, '.') {
+		return cleanPath == p
+	}
+	// Segment-bounded route prefixes (e.g. /healthz matches /healthz or /healthz/..., NOT /healthz-anything).
+	return cleanPath == p || strings.HasPrefix(cleanPath, p+"/")
+}
+
 // IsStaticOrSystemBypass reports whether URI is a static asset or system route
 // that must never be trapped behind an HTML PoW interstitial.
 func IsStaticOrSystemBypass(rawURI string, extraPrefixes []string) (bool, string) {
 	uri := rawURI
-	if idx := strings.IndexByte(uri, '?'); idx >= 0 {
+	if idx := strings.IndexAny(uri, "?#"); idx >= 0 {
 		uri = uri[:idx]
 	}
 	if uri == "" {
 		uri = "/"
 	}
+	// Never bypass any request attempting path traversal or encoded-dot tricks.
+	if hasPathTraversalOrUnsafeEncoding(uri) {
+		return false, ""
+	}
+	if !strings.HasPrefix(uri, "/") {
+		uri = "/" + uri
+	}
+	hadTrailingSlash := len(uri) > 1 && strings.HasSuffix(uri, "/")
+	cleaned := path.Clean(uri)
+	if hadTrailingSlash && cleaned != "/" && !strings.HasSuffix(cleaned, "/") {
+		cleaned += "/"
+	}
 	for _, p := range defaultBypassPrefixes {
-		if strings.HasPrefix(uri, p) {
+		if matchBypassPrefixStrict(cleaned, p) {
 			return true, "bypass_prefix"
 		}
 	}
 	for _, p := range extraPrefixes {
-		p = strings.TrimSpace(p)
-		if p != "" && strings.HasPrefix(uri, p) {
+		if matchBypassPrefixStrict(cleaned, p) {
 			return true, "bypass_prefix"
 		}
 	}
-	if dot := strings.LastIndexByte(uri, '.'); dot >= 0 && dot < len(uri)-1 {
-		ext := strings.ToLower(uri[dot:])
+	// Check static file extension strictly on the final path segment.
+	lastSlash := strings.LastIndexByte(cleaned, '/')
+	base := cleaned[lastSlash+1:]
+	if dot := strings.LastIndexByte(base, '.'); dot >= 0 && dot < len(base)-1 {
+		ext := strings.ToLower(base[dot:])
 		if _, ok := defaultBypassExtensions[ext]; ok {
 			return true, "bypass_static_asset"
 		}
@@ -180,15 +256,15 @@ func AssessRisk(in EvalInput, subnetBoost int) RiskReport {
 		signals = append(signals, "spoofed_search_bot")
 	}
 
+	sp := strings.ToLower(strings.TrimSpace(in.SSLProtocol))
+	isLegacyTLS := sp == "tlsv1.2" || sp == "tlsv1.1" || sp == "tlsv1" || sp == "sslv3"
 	if in.JA4 != "" && (modernBrowser || hasAuto) && isNonBrowserJA4(in.JA4) {
 		score += 40
 		signals = append(signals, "ja4_ua_mismatch")
-	} else if in.JA4 == "" && modernBrowser {
-		sp := strings.ToLower(strings.TrimSpace(in.SSLProtocol))
-		if sp == "tlsv1.2" || sp == "tlsv1.1" || sp == "tlsv1" || sp == "sslv3" {
-			score += 40
-			signals = append(signals, "tls_ua_mismatch")
-		}
+	} else if modernBrowser && isLegacyTLS {
+		// Also enforce TLS protocol mismatch when JA4 is absent or contradicts a legacy TLS handshake.
+		score += 40
+		signals = append(signals, "tls_ua_mismatch")
 	}
 
 	if modernBrowser && (strings.TrimSpace(in.AcceptLang) == "" || strings.TrimSpace(in.SecFetchMode) == "") {
@@ -261,9 +337,14 @@ func RandomNonceHex(numBytes int) string {
 
 func hostBinding(host string) string {
 	h := strings.ToLower(strings.TrimSpace(host))
-	if idx := strings.IndexByte(h, ':'); idx > 0 && !strings.HasPrefix(h, "[") {
-		h = h[:idx]
+	if h == "" {
+		return ""
 	}
+	if splitHost, _, err := net.SplitHostPort(h); err == nil {
+		h = splitHost
+	}
+	h = strings.TrimPrefix(h, "[")
+	h = strings.TrimSuffix(h, "]")
 	return h
 }
 

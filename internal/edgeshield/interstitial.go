@@ -17,14 +17,39 @@ func escapeJSString(s string) string {
 	return r.Replace(s)
 }
 
+func sanitizeCSPNonce(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || len(raw) > 128 {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '+' || c == '/' || c == '=' || c == '_' || c == '-' {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
 // RenderInterstitialHTML builds a tiny, zero-external-domain, paper-ink HTML PoW interstitial
 // with Web Crypto SHA-256 and pure-JS fallback (works on both HTTPS and non-HTTPS dev origins).
-func RenderInterstitialHTML(token, nonce string, difficulty int, passEndpoint, acceptLang string) string {
+// An optional CSP nonce may be passed as the final variadic argument.
+func RenderInterstitialHTML(token, nonce string, difficulty int, passEndpoint, acceptLang string, cspNonce ...string) string {
 	diff := ClampDifficulty(difficulty)
 	if strings.TrimSpace(passEndpoint) == "" {
 		passEndpoint = "/_wy_edge/pass"
 	}
 	isZH := strings.Contains(strings.ToLower(acceptLang), "zh")
+
+	nonceAttr := ""
+	if len(cspNonce) > 0 {
+		if cleanNonce := sanitizeCSPNonce(cspNonce[0]); cleanNonce != "" {
+			nonceAttr = ` nonce="` + cleanNonce + `"`
+		}
+	}
 
 	title := "Security Verification · WordYeah"
 	heading := "Verifying your connection"
@@ -32,7 +57,10 @@ func RenderInterstitialHTML(token, nonce string, difficulty int, passEndpoint, a
 	statusInit := "Computing proof of work..."
 	statusVerify := "Verifying clearance..."
 	statusDone := "Verified. Redirecting..."
-	statusFail := "Verification failed. Retrying..."
+	statusFail := "Verification failed. Please retry."
+	statusTimeout := "Verification timed out. Please retry."
+	statusCookie := "Please enable cookies to continue / 请启用浏览器 Cookie 后重试"
+	retryLabel := "Retry"
 	noscriptMsg := "JavaScript is required to complete this security check."
 	langAttr := "en"
 
@@ -44,7 +72,9 @@ func RenderInterstitialHTML(token, nonce string, difficulty int, passEndpoint, a
 		statusInit = "正在完成浏览器安全计算..."
 		statusVerify = "正在签发通行凭证..."
 		statusDone = "核验通过，正在进入页面..."
-		statusFail = "核验未通过，正在重试..."
+		statusFail = "核验未通过，请点击重试。"
+		statusTimeout = "核验超时，请点击重试。"
+		retryLabel = "重试"
 		noscriptMsg = "当前页面需要启用 JavaScript 以完成安全核验。"
 	}
 
@@ -53,7 +83,7 @@ func RenderInterstitialHTML(token, nonce string, difficulty int, passEndpoint, a
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow">
 <title>%s</title>
-<style>
+<style%s>
 :root{color-scheme:light dark}
 body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC",sans-serif;background:#f7f7f5;color:#1c1c1a}
 .card{max-width:400px;width:90%%;padding:28px 26px;border-radius:12px;background:#fff;border:1px solid #e5e5e0;box-shadow:0 2px 10px rgba(0,0,0,.04);text-align:center}
@@ -62,20 +92,35 @@ p{margin:0 0 18px;font-size:13.5px;color:#575752;line-height:1.55}
 .bar{height:5px;background:#ecece7;border-radius:999px;overflow:hidden}
 .fill{height:100%%;width:18%%;background:#1c1c1a;transition:width .2s ease}
 .st{margin-top:12px;font-size:12px;color:#6f6f68}
+.rb{display:none;margin-top:14px;padding:7px 16px;font-size:12.5px;font-family:inherit;color:#fff;background:#1c1c1a;border:0;border-radius:7px;cursor:pointer}
 .ft{margin-top:18px;font-size:11px;color:#9a9a92}
-@media(prefers-color-scheme:dark){body{background:#181817;color:#eeeeea}.card{background:#22211f;border-color:#343330}.p,p{color:#a8a8a0}.bar{background:#343330}.fill{background:#e5e5df}.st{color:#b4b4ac}}
+@media(prefers-color-scheme:dark){body{background:#181817;color:#eeeeea}.card{background:#22211f;border-color:#343330}.p,p{color:#a8a8a0}.bar{background:#343330}.fill{background:#e5e5df}.st{color:#b4b4ac}.rb{background:#e5e5df;color:#181817}}
 </style></head><body>
 <main class="card" role="status" aria-live="polite">
 <h1>%s</h1>
 <p>%s</p>
 <div class="bar"><div class="fill" id="f"></div></div>
 <div class="st" id="s">%s</div>
+<button type="button" class="rb" id="rb">%s</button>
 <noscript><p>%s</p></noscript>
 <div class="ft">WordYeah Edge Shield</div>
 </main>
-<script>(async function(){
+<script%s>(async function(){
 var T="%s",N="%s",D=%d,U="%s";
-var f=document.getElementById("f"),s=document.getElementById("s");
+var f=document.getElementById("f"),s=document.getElementById("s"),rb=document.getElementById("rb");
+var COOKIE_MSG="%s",RL_KEY="wy_edge_rl",RL_MAX=2,RL_WIN=30000,SOLVE_TIMEOUT=90000;
+function showRetry(msg){s.textContent=msg;rb.style.display="inline-block";}
+rb.onclick=function(){try{sessionStorage.removeItem(RL_KEY);}catch(_){}window.location.reload();};
+function canReload(){
+try{
+var now=Date.now(),raw=sessionStorage.getItem(RL_KEY),c=0,t=now;
+if(raw){var parts=raw.split(":");c=parseInt(parts[0],10)||0;t=parseInt(parts[1],10)||now;if(now-t>RL_WIN){c=0;t=now;}}
+if(c>=RL_MAX){return false;}
+sessionStorage.setItem(RL_KEY,(c+1)+":"+t);
+return true;
+}catch(_){return navigator.cookieEnabled!==false;}
+}
+if(navigator.cookieEnabled===false){showRetry(COOKIE_MSG);return;}
 var enc=new TextEncoder(),prefix="0".repeat(D),n=0,batch=64;
 function sha256Fallback(str){
 var b=enc.encode(str),l=b.length,m=new Uint8Array(((l+9+63)>>6)<<6);
@@ -94,8 +139,9 @@ return H.map(function(x){return(x>>>0).toString(16).padStart(8,"0");}).join("");
 }
 function toHex(buf){var a=new Uint8Array(buf),h="";for(var i=0;i<a.length;i++)h+=a[i].toString(16).padStart(2,"0");return h;}
 async function solve(){
-var useSubtle=!!(window.crypto&&window.crypto.subtle);
+var useSubtle=!!(window.crypto&&window.crypto.subtle),deadline=Date.now()+SOLVE_TIMEOUT;
 while(true){
+if(Date.now()>deadline){throw new Error("timeout");}
 if(useSubtle){
 var jobs=[];for(var i=0;i<batch;i++){var c=n+i;jobs.push(crypto.subtle.digest("SHA-256",enc.encode(N+":"+c)).then(toHex));}
 var res=await Promise.all(jobs);
@@ -110,12 +156,17 @@ try{
 var sol=await solve();
 f.style.width="92%%";s.textContent="%s";
 var r=await fetch(U,{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/x-www-form-urlencoded"},body:"token="+encodeURIComponent(T)+"&solution="+encodeURIComponent(String(sol))});
-if(r.ok){f.style.width="100%%";s.textContent="%s";window.location.reload();}
-else{s.textContent="%s";setTimeout(function(){window.location.reload();},1500);}
-}catch(e){s.textContent="%s";}
+if(r.ok){
+f.style.width="100%%";
+if(canReload()){s.textContent="%s";window.location.reload();}
+else{showRetry(COOKIE_MSG);}
+}else{showRetry("%s");}
+}catch(e){showRetry(e&&e.message==="timeout"?"%s":"%s");}
 })();</script></body></html>`,
-		langAttr, title, heading, desc, statusInit, noscriptMsg,
+		langAttr, title, nonceAttr, heading, desc, statusInit, retryLabel, noscriptMsg, nonceAttr,
 		escapeJSString(token), escapeJSString(nonce), diff, escapeJSString(passEndpoint),
-		escapeJSString(statusVerify), escapeJSString(statusDone), escapeJSString(statusFail), escapeJSString(statusFail),
+		escapeJSString(statusCookie),
+		escapeJSString(statusVerify), escapeJSString(statusDone), escapeJSString(statusFail),
+		escapeJSString(statusTimeout), escapeJSString(statusFail),
 	)
 }

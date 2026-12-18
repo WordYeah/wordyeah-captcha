@@ -148,7 +148,7 @@ func TestEdgeShieldEndToEndFlow(t *testing.T) {
 	}
 
 	// 6. Full challenge -> solve -> pass -> replay reject -> clearance cookie round-trip.
-	chReq := httptest.NewRequest(http.MethodGet, "/v1/edge/challenge?force_difficulty=2&pass_endpoint=/_wy_edge/pass", nil)
+	chReq := httptest.NewRequest(http.MethodGet, "/v1/edge/challenge?difficulty=2&pass_endpoint=/_wy_edge/pass", nil)
 	chReq.RemoteAddr = "127.0.0.1:40006"
 	chReq.Header.Set("X-Original-Host", "library.cocobook.com")
 	chReq.Header.Set("Accept-Language", "zh-CN")
@@ -238,5 +238,174 @@ func TestEdgeShieldEndToEndFlow(t *testing.T) {
 	h.ServeHTTP(rec, afterTrap)
 	if rec.Code != http.StatusUnauthorized || rec.Header().Get("X-WordYeah-Edge-Decision") != "challenge_required" {
 		t.Fatalf("expected 401 challenge_required after /24 honeypot hit, got %d (%s)", rec.Code, rec.Header().Get("X-WordYeah-Edge-Decision"))
+	}
+}
+
+func TestEdgeShieldSecurityRegressions(t *testing.T) {
+	srv, priv := newEdgeShieldTestServer(t)
+	h := srv.Handler()
+
+	// P0-3: Untrusted external caller MUST receive 403 on ALL /v1/edge/* endpoints.
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/v1/edge/check"},
+		{http.MethodGet, "/v1/edge/challenge?force_difficulty=1"},
+		{http.MethodPost, "/v1/edge/pass"},
+		{http.MethodGet, "/v1/edge/honeypot"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader("token=a&solution=1"))
+		req.RemoteAddr = "198.51.100.10:55555"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for untrusted peer on %s %s, got %d", tc.method, tc.path, rec.Code)
+		}
+	}
+
+	// P0-3: force_difficulty=1 MUST NOT downgrade below risk-assessed difficulty.
+	downgradeReq := httptest.NewRequest(http.MethodGet, "/v1/edge/challenge?difficulty=4&force_difficulty=1", nil)
+	downgradeReq.RemoteAddr = "127.0.0.1:41001"
+	downgradeReq.Header.Set("X-Original-Host", "library.cocobook.com")
+	downgradeReq.Header.Set("X-CSP-Nonce", "nonceXYZ123")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, downgradeReq)
+	if rec.Code != http.StatusAccepted || rec.Header().Get("X-WordYeah-Edge-Difficulty") != "4" {
+		t.Fatalf("expected 202 with difficulty=4 (no downgrade), got %d diff=%q", rec.Code, rec.Header().Get("X-WordYeah-Edge-Difficulty"))
+	}
+	if !strings.Contains(rec.Body.String(), `<script nonce="nonceXYZ123">`) {
+		t.Fatalf("expected X-CSP-Nonce forwarded into interstitial script tag")
+	}
+
+	// force_difficulty CAN raise difficulty above risk-assessed difficulty.
+	raiseReq := httptest.NewRequest(http.MethodGet, "/v1/edge/challenge?difficulty=2&force_difficulty=5", nil)
+	raiseReq.RemoteAddr = "127.0.0.1:41002"
+	raiseReq.Header.Set("X-Original-Host", "library.cocobook.com")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, raiseReq)
+	if rec.Code != http.StatusAccepted || rec.Header().Get("X-WordYeah-Edge-Difficulty") != "5" {
+		t.Fatalf("expected 202 with raised difficulty=5, got %d diff=%q", rec.Code, rec.Header().Get("X-WordYeah-Edge-Difficulty"))
+	}
+
+	// P0-1: Path traversal must NOT bypass /v1/edge/check even under_attack=1.
+	travReq := httptest.NewRequest(http.MethodGet, "/v1/edge/check?under_attack=1", nil)
+	travReq.RemoteAddr = "127.0.0.1:41003"
+	travReq.Header.Set("X-Original-Host", "library.cocobook.com")
+	travReq.Header.Set("X-Original-URI", "/.well-known/../document/CB-000760")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, travReq)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for traversal URI under_attack=1, got %d (%s)", rec.Code, rec.Header().Get("X-WordYeah-Edge-Decision"))
+	}
+
+	// P0-2: Spoofed t13 X-SSL-JA4 cannot suppress TLSv1.2 mismatch detection.
+	spoofTLS := httptest.NewRequest(http.MethodGet, "/v1/edge/check", nil)
+	spoofTLS.RemoteAddr = "127.0.0.1:41004"
+	spoofTLS.Header.Set("X-Original-Host", "library.cocobook.com")
+	spoofTLS.Header.Set("X-Original-URI", "/document/CB-000760")
+	spoofTLS.Header.Set("X-SSL-Protocol", "TLSv1.2")
+	spoofTLS.Header.Set("X-SSL-JA4", "t13d1516h2_8daaf6152771_e5627efa2ab1")
+	spoofTLS.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
+	spoofTLS.Header.Set("Accept-Language", "en-US")
+	spoofTLS.Header.Set("Sec-Fetch-Mode", "navigate")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, spoofTLS)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when TLSv1.2 contradicts spoofed t13 JA4, got %d (%s)", rec.Code, rec.Header().Get("X-WordYeah-Edge-Decision"))
+	}
+
+	// P0-4: RFC 9421 verification uses X-Original-Method/Host/URI AND consumes ReplayKey.
+	origClientReq := httptest.NewRequest(http.MethodPost, "https://library.cocobook.com/document/CB-000760?page=2", nil)
+	origClientReq.Host = "library.cocobook.com"
+	now := srv.nowFunc()
+	if err := agentpass.SignRFC9421Request(origClientReq, "wy_ak_edge", priv, now.Add(-5*time.Second), now.Add(2*time.Minute)); err != nil {
+		t.Fatalf("SignRFC9421Request: %v", err)
+	}
+	subReq := httptest.NewRequest(http.MethodGet, "/v1/edge/check?under_attack=1&sitekey=wy_pk_library", nil)
+	subReq.RemoteAddr = "127.0.0.1:41005"
+	subReq.Host = "127.0.0.1:16091"
+	subReq.Header.Set("X-Original-Method", http.MethodPost)
+	subReq.Header.Set("X-Original-Host", "library.cocobook.com")
+	subReq.Header.Set("X-Original-URI", "/document/CB-000760?page=2")
+	subReq.Header.Set("X-Forwarded-Proto", "https")
+	subReq.Header.Set("Signature-Input", origClientReq.Header.Get("Signature-Input"))
+	subReq.Header.Set("Signature", origClientReq.Header.Get("Signature"))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, subReq)
+	if rec.Code != http.StatusOK || rec.Header().Get("X-WordYeah-Edge-Auth") != "rfc9421" {
+		t.Fatalf("expected 200 rfc9421 via reconstructed original request, got %d (%s)", rec.Code, rec.Header().Get("X-WordYeah-Edge-Decision"))
+	}
+	// Replay of the exact same RFC 9421 signature MUST be rejected (401).
+	subReplay := subReq.Clone(subReq.Context())
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, subReplay)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on replayed RFC 9421 signature, got %d", rec.Code)
+	}
+
+	// P0-7: Non-safe method (POST) & AJAX/JSON requests receive structured 403 JSON instead of 405/HTML.
+	for _, tc := range []struct {
+		name   string
+		method string
+		hdrs   map[string]string
+	}{
+		{"direct POST (Caddy rewrite)", http.MethodPost, nil},
+		{"Nginx X-Original-Method POST", http.MethodGet, map[string]string{"X-Original-Method": "POST"}},
+		{"XHR AJAX GET", http.MethodGet, map[string]string{"X-Requested-With": "XMLHttpRequest"}},
+		{"JSON Accept GET", http.MethodGet, map[string]string{"Accept": "application/json"}},
+	} {
+		req := httptest.NewRequest(tc.method, "/v1/edge/challenge", nil)
+		req.RemoteAddr = "127.0.0.1:41006"
+		req.Header.Set("X-Original-Host", "library.cocobook.com")
+		for k, v := range tc.hdrs {
+			req.Header.Set(k, v)
+		}
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), `"edge_challenge_required"`) || !strings.Contains(rec.Body.String(), `"reload_required":true`) {
+			t.Fatalf("%s: expected 403 JSON edge_challenge_required, got %d: %s", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+
+	// P0-7: handleEdgePass clamps ttl > 1800 so minted cookie is always accepted by handleEdgeCheck.
+	chReq := httptest.NewRequest(http.MethodGet, "/v1/edge/challenge?difficulty=1", nil)
+	chReq.RemoteAddr = "127.0.0.1:41007"
+	chReq.Header.Set("X-Original-Host", "library.cocobook.com")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, chReq)
+	mTok := regexp.MustCompile(`var T="([^"]+)",N="([^"]+)"`).FindStringSubmatch(rec.Body.String())
+	if len(mTok) != 3 {
+		t.Fatalf("failed to parse token/nonce")
+	}
+	sol := ""
+	for i := 0; i < 10000; i++ {
+		if edgeshield.VerifyPoW(mTok[2], strconv.Itoa(i), 1) {
+			sol = strconv.Itoa(i)
+			break
+		}
+	}
+	passReq := httptest.NewRequest(http.MethodPost, "/v1/edge/pass?ttl=86400", strings.NewReader(url.Values{"token": {mTok[1]}, "solution": {sol}}.Encode()))
+	passReq.RemoteAddr = "127.0.0.1:41008"
+	passReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	passReq.Header.Set("X-Original-Host", "library.cocobook.com")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, passReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /v1/edge/pass?ttl=86400, got %d: %s", rec.Code, rec.Body.String())
+	}
+	ck := rec.Result().Cookies()
+	if len(ck) == 0 || ck[0].MaxAge > edgeshield.MaxCookieTTL {
+		t.Fatalf("expected cookie MaxAge <= %d, got %+v", edgeshield.MaxCookieTTL, ck)
+	}
+	chk := httptest.NewRequest(http.MethodGet, "/v1/edge/check?under_attack=1", nil)
+	chk.RemoteAddr = "127.0.0.1:41009"
+	chk.Header.Set("X-Original-Host", "library.cocobook.com")
+	chk.Header.Set("X-Original-URI", "/document/CB-000760")
+	chk.AddCookie(ck[0])
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, chk)
+	if rec.Code != http.StatusOK || rec.Header().Get("X-WordYeah-Edge-Decision") != "valid_clearance" {
+		t.Fatalf("expected clamped cookie to pass /v1/edge/check, got %d (%s)", rec.Code, rec.Header().Get("X-WordYeah-Edge-Decision"))
 	}
 }

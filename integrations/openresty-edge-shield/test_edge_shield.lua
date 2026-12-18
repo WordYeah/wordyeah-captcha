@@ -365,11 +365,15 @@ do
     local sol = solve_pow(nonce, 2)
     assert_true(sol ~= nil, "found valid PoW solution for difficulty 2")
 
-    -- Reject wrong PoW solution
+    -- Reject wrong PoW solution (deterministically choose a guaranteed non-matching value)
+    local bad_sol = 999999999
+    while shield.verify_pow(nonce, bad_sol, 2) do
+        bad_sol = bad_sol + 1
+    end
     local mock_bad_pow = new_mock_ngx({
         now = 1796400005,
         method = "POST",
-        body = "token=" .. token .. "&solution=999999999",
+        body = "token=" .. token .. "&solution=" .. tostring(bad_sol),
         var = { uri = "/_challenge/edge-pass", host = "example.com", scheme = "https" },
     })
     mock_bad_pow.shared = mock_shared.shared

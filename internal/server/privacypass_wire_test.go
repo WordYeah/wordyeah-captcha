@@ -142,4 +142,15 @@ func TestSiteverifyPrivacyPassEndToEndAndReplay(t *testing.T) {
 	if eps["signature_directory"] != "https://captcha.wenpai.net/.well-known/http-message-signatures-directory" {
 		t.Fatalf("unexpected signature_directory endpoint: %+v", eps)
 	}
+
+	// 6. P1-8: hasPrivateTokenAuthHeader must require scheme prefix, never substring inside Bearer tokens.
+	if hasPrivateTokenAuthHeader("Bearer abc_PrivateToken_xyz") {
+		t.Fatalf("Bearer header containing 'PrivateToken' substring must NOT match Privacy Pass scheme")
+	}
+	if hasPrivateTokenAuthHeader("PrivateTokenXYZ token=abc") {
+		t.Fatalf("PrivateTokenXYZ without whitespace delimiter must NOT match")
+	}
+	if !hasPrivateTokenAuthHeader("PrivateToken token=abc") || !hasPrivateTokenAuthHeader("  privatetoken token=abc") {
+		t.Fatalf("valid PrivateToken Authorization header must match")
+	}
 }

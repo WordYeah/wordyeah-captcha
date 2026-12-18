@@ -218,17 +218,21 @@ func (f *FileStore) Compact() error {
 		return err
 	}
 
-	if err := f.file.Close(); err != nil {
-		return err
-	}
+	// Perform atomic rename while keeping the existing FD open until the new file
+	// is successfully reopened, so f.file is never left pointing at a closed FD on error.
 	if err := os.Rename(tmpPath, f.path); err != nil {
+		_ = os.Remove(tmpPath)
 		return err
 	}
 	reopened, err := os.OpenFile(f.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
 	}
+	old := f.file
 	f.file = reopened
+	if old != nil {
+		_ = old.Close()
+	}
 	return nil
 }
 
