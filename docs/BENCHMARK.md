@@ -1,8 +1,17 @@
-# WordYeah Captcha Benchmarks
+# WordYeah Captcha Benchmarks (`v0.9.4`)
 
-All benchmarks are reproducible with zero external dependencies using `bench/benchmark.mjs` (Node.js 20+).
+All benchmarks are reproducible with zero external dependencies using `bench/benchmark.mjs` (Node.js 20+) and `bench/repro.sh`.
 
-## 1. Offline SHA-256 PoW Solve Latency
+## 1. Frontend Widget Size Budget
+
+Measured on `v0.9.4` (`node web/verify-widget.mjs` & `gzip`):
+
+| Asset | Raw Bytes | Gzip (`-6` / `-9`) | Published Metric |
+| :--- | ---: | ---: | :--- |
+| `web/wordyeah-challenge.min.js` | `12,354 B` | `5,818 B` | **`12.1 KB (minified)` / `5.7 KB (gzip)`** |
+| `web/wordyeah-challenge.js` | `16,847 B` | `6,542 B` / `6,530 B` | Unminified readable source |
+
+## 2. Offline SHA-256 PoW Solve Latency
 
 Measured locally with `node bench/benchmark.mjs --offline-pow` (Node.js `v22.17.1`, Apple M3 Ultra, 28 cores, `darwin/arm64`, single-threaded Node.js `crypto.createHash("sha256")`):
 
@@ -12,7 +21,7 @@ Measured locally with `node bench/benchmark.mjs --offline-pow` (Node.js `v22.17.
 | 200,000 | 15 | 62.88 ms | 66.69 ms | 129.50 ms | 129.50 ms | 1,590,377 H/s |
 | 500,000 | 15 | 153.98 ms | 151.33 ms | 288.20 ms | 288.20 ms | 1,623,576 H/s |
 
-Note: Browser Web Crypto (`crypto.subtle.digest`) runs asynchronously with per-call IPC overhead, so browser solve times are typically higher than native Node.js OpenSSL SHA-256 (often 80 ms to 350 ms for `maxnumber=50000` depending on device CPU). Running inside the widget's inline Blob Web Worker keeps the browser main thread responsive during higher difficulty tiers.
+Note: Browser Web Crypto (`crypto.subtle.digest`) runs asynchronously with per-call IPC overhead, so browser solve times are typically 80 ms to 350 ms for `maxnumber=50000` depending on device CPU. Running inside the widget's inline Blob Web Worker pool (1..4 workers for `wordyeah-pow-v2`) keeps the browser main thread responsive even during escalated tiers.
 
 ### Reproduce Offline PoW Benchmark
 
@@ -22,9 +31,9 @@ node bench/benchmark.mjs --offline-pow
 node bench/benchmark.mjs --offline-pow --samples 50 --json
 ```
 
-## 2. Live Go Server HTTP Throughput & Latency
+## 3. Live Go Server HTTP Throughput & Latency
 
-Measured locally against the compiled static Go binary (`CGO_ENABLED=0`, 6.1 MB) with `bench/benchmark.mjs` (`Node.js v23.11.0`, Apple M3 Ultra, 28 cores, `darwin/arm64`, ALTCHA `maxnumber=50000`, 5s sustained per phase):
+Measured locally against the compiled static Go binary (`CGO_ENABLED=0`) with `bench/benchmark.mjs` (`Node.js v23.11.0`, Apple M3 Ultra, 28 cores, `darwin/arm64`, ALTCHA `maxnumber=50000`, 5s sustained per phase):
 
 | Phase | Concurrency | Store Mode | QPS | P50 | P95 | Replay Rejection |
 | :--- | ---: | :--- | ---: | ---: | ---: | :--- |
@@ -38,11 +47,11 @@ Measured locally against the compiled static Go binary (`CGO_ENABLED=0`, 6.1 MB)
 | Verify (`POST /v1/siteverify` RTT) | 32 | Redis 7 | 75.3 | 206.36 ms | 397.86 ms | PASS (`timeout-or-duplicate`) |
 | E2E (Issue + Solve + Verify) | 32 | Redis 7 | 75.3 | 427.79 ms | 510.61 ms | PASS (`timeout-or-duplicate`) |
 
-Note: During the E2E phase, the single-process Node.js benchmark harness runs synchronous SHA-256 PoW solving alongside HTTP verify calls, so measured verify RTT includes client event-loop queuing delay; standalone `/v1/siteverify` server processing latency is sub-millisecond.
+On a 4-core Linux `x86_64` host (`DURATION_SEC=5 bash bench/repro.sh`), standalone server-only microbenchmarks achieve `~31,509 req/s` on `/v1/public/challenge/issue`, `~29,736 req/s` on `wordyeah-pow-v2` verification, and `~25,810 req/s` on Redis-backed `/v1/siteverify` within `11.7-14.1 MB` RSS.
 
 ### Reproduce Live Server Benchmark
 
-1. Start `wordyeah-captcha` listening on `127.0.0.1:18765` with a test sitekey (`demo-sitekey` / `demo-secret`) allowing `https://captcha.example.com`.
+1. Start `wordyeah-captcha` listening on `127.0.0.1:18765` with a test sitekey (`demo-sitekey` / `demo-secret`) allowing `https://your-site.org`.
 2. Run the benchmark suite:
 
 ```bash
@@ -50,9 +59,9 @@ node bench/benchmark.mjs \
   --url http://127.0.0.1:18765 \
   --sitekey demo-sitekey \
   --secret demo-secret \
-  --origin https://captcha.example.com \
+  --origin https://your-site.org \
   --concurrency 8 \
   --duration 10
 ```
 
-3. Verify the output reports `Replay Rejection Check: PASS` with `error-codes: ["timeout-or-duplicate"]`.
+3. Confirm the output reports `Replay Rejection Check: PASS` with `error-codes: ["timeout-or-duplicate"]`.

@@ -16,7 +16,7 @@ client = WordYeahAgentClient(
 )
 
 resp = client.post(
-    "https://api.example.com/v1/query",
+    "https://your-site.org",
     json_body={"prompt": "hello"},
 )
 if resp.ok:
@@ -32,10 +32,10 @@ from wordyeah_agent import sign_rfc9421_request
 
 sig_headers = sign_rfc9421_request(
     method="POST",
-    url="https://api.example.com/v1/query",
+    url="https://your-site.org",
     key_id="agent-prod-key-1",
     private_key_pem=os.environ["AGENT_ED25519_PRIVATE_KEY_PEM"],
-    signature_agent="https://agent.example.com",
+    signature_agent="https://your-site.org",
 )
 ```
 

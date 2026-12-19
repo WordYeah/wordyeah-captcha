@@ -1,13 +1,13 @@
-# WordYeah Captcha（无言验证）v0.9.0 无障碍合规自评报告（VPAT 2.4 / WCAG 2.2 AA）
+# WordYeah Captcha（无言验证）v0.9.4 无障碍合规自评报告（VPAT 2.4 / WCAG 2.2 AA）
 
 ## 1. 产品与评估元数据
 
 | 项目 | 说明 |
 | :--- | :--- |
-| **产品名称与版本** | WordYeah Captcha（无言验证）v0.9.0 |
-| **评估组件范围** | 浏览器端核心挑战组件（`web/wordyeah-challenge.js`、`web/wordyeah-challenge.min.js`）、React/Vue 封装组件（`sdk/react/`、`sdk/vue/`）及 OpenResty 边缘验证页（`integrations/openresty-edge-shield/wordyeah_edge_shield.lua`） |
+| **产品名称与版本** | WordYeah Captcha（无言验证）v0.9.4 |
+| **评估组件范围** | 浏览器端核心挑战组件（`web/wordyeah-challenge.js`、`web/wordyeah-challenge.min.js`，`12.1 KB` minified / `5.7 KB` gzip）、React/Vue 封装组件（`sdk/react/`、`sdk/vue/`）、Go 原生边缘验证页（`internal/edgeshield/interstitial.go`）及 OpenResty 边缘验证页（`integrations/openresty-edge-shield/wordyeah_edge_shield.lua`） |
 | **报告模板标准** | ITI VPAT 2.4 Revised Edition（WCAG 2.2 Level A & Level AA） |
-| **评估日期** | 2026-12-06 |
+| **评估日期** | 2026-12-19 |
 | **评估方法** | 源码与样式表逐行审查、WCAG 2.x 相对亮度（Relative Luminance）对比度数学核算、键盘纯焦点路径走查、Shadow DOM / Light DOM 辅助技术语义树核验，以及自动化门禁测试套件（`node web/verify-widget.mjs`）持续验证 |
 
 ## 2. 架构级无障碍说明：零视觉与听觉谜题门槛
@@ -74,12 +74,12 @@ WordYeah Captcha 在协议层消除感官与认知测试门槛：
 
 ```html
 <div
-  class="wordyeah-challenge"
   data-wordyeah-challenge
   data-sitekey="YOUR_SITEKEY"
-  data-endpoint="/_challenge/issue"
+  data-endpoint="/v1/public/challenge/issue"
   style="--wy-muted: #596070"
 ></div>
+<script src="/v1/public/widget.js" defer></script>
 <noscript>
   <p role="alert">
     当前浏览器已禁用 JavaScript，无法自动完成安全验证。提交后您的内容将转入人工审核队列，或请启用 JavaScript 后重试。

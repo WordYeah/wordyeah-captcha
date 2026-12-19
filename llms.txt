@@ -1,28 +1,55 @@
-# WordYeah Captcha (llms.txt)
+# WordYeah Captcha v0.9.4 (llms.txt)
 
-> Self-hosted, zero-external-domain Proof-of-Work CAPTCHA server (Go single binary), `<= 8KB` browser widget, and multi-language SDKs (PHP, TypeScript, Python, Go). Compatible with ALTCHA (`altcha-sha256-v1`), Cap.js (`cap-sha256-v1`), and Cloudflare Turnstile `POST /v1/siteverify`.
+> Self-hosted, privacy-first Proof-of-Work CAPTCHA server (Go single static binary, MIT), Go-native Edge Shield, AI Agent Passport & RFC 9421 verifier, `5.7 KB (gzip)` / `12.1 KB (minified)` browser widget (`web/wordyeah-challenge.min.js`: `12,354 B raw`, `5,818 B gzip`), 8 official SDKs, and 2 native integrations.
 > Canonical source repository: FeiCode (`https://feicode.com/wordyeah/wordyeah-captcha`). Official read-only mirror: GitHub `WordYeah` organization (`https://github.com/WordYeah/wordyeah-captcha`).
 
-## Core Docs
-- `README.md`: English overview, Docker quickstart, feature comparison, and CSS customization.
-- `README.zh-CN.md`: Simplified Chinese overview and quickstart.
-- `docs/ARCHITECTURE.md`: Protocol details (ALTCHA & Cap.js), 3-level adaptive rate limiting (IP, IPv4 `/24`, IPv6 `/64`, sitekey burst), durable file vs Redis replay store, and security boundaries.
-- `docs/API.md`: Complete HTTP API contract (`/healthz`, `/readyz`, `/metrics`, `/v1/public/widget.js`, `/v1/public/challenge/issue`, `/v1/public/challenge/verify`, `/v1/siteverify`, `/v1/public/challenge/degrade`) and env vars.
-- `docs/WIDGET-AND-SDK.md`: `<= 8KB` widget attributes (`data-sitekey`, `data-endpoint`, `data-lang`, `data-brand`, `data-nonce`), CSS tokens (`--wy-accent`, `--wy-radius`, `--wy-bg`, `--wy-border`, `--wy-fg`), JS API (`window.wordyeahChallenge`), CustomEvents, and PHP/TypeScript/Python/Go SDK usage.
-- `docs/DEPLOYMENT.md`: Docker Compose (file store + optional Redis profile), Nginx/OpenResty/Caddy same-origin proxy rules, systemd hardening, and `TRUSTED_PROXIES` guidance.
-- `docs/MIGRATION-FROM-TURNSTILE.md`: 5-minute migration and zero-downtime dual-mode (`verifyTurnstileOrWordYeah`) guide from Cloudflare Turnstile.
-- `docs/BENCHMARK.md`: Reproducible offline PoW and live HTTP benchmark instructions.
-- `CHANGELOG.md`: Release history.
+## Live Public Endpoints
+- Mainland China CAPTCHA Edge: `https://captcha.wenpai.net`
+- Global CAPTCHA Edge: `https://captcha.wuyan.org`
+- Managed Console & MCP Control Plane: `https://console.wordyeah.com`
+- Open-Source Portal & One-Line Installer: `https://wuyan.org` (`https://wuyan.org/install.sh`)
+- Commercial Portal: `https://wordyeah.com`
 
-## Deployment Templates
-- `deploy/proxy/nginx.conf`: Nginx same-origin proxy (`/ _challenge/{widget.js,issue,degrade}` open; verify & metrics return `404`).
-- `deploy/proxy/openresty.conf`: OpenResty proxy with `resty.limit.req` edge guard.
-- `deploy/proxy/caddy.Caddyfile`: Caddy 2 same-origin proxy config.
-- `deploy/proxy/docker-compose.yml`: Standalone file-store default + optional `--profile redis`.
-- `deploy/systemd/wordyeah-captcha.service`: Hardened systemd unit.
-- `deploy/systemd/wordyeah-captcha.env.example`: Environment variable template.
+## Quickstart Modes (`v0.9.4`)
+- Single static binary: `curl -fsSL https://wuyan.org/install.sh | sh` then `wordyeah-captcha -quickstart` (or `-init`, `-check-config`, `-config`).
+- Paired stack (`wordyeah-captcha` + `wordyeah-console`): `cd deploy/quickstart && bash init-env.sh && docker compose up -d`.
+- Standalone root `docker-compose.yml`: requires setting `WORDYEAH_HMAC_SECRET` first (`export WORDYEAH_HMAC_SECRET="$(openssl rand -hex 32)" && docker compose up -d`).
 
-## Interactive Demo & Benchmark Tools
-- `demo/index.html`: Zero-CDN interactive playground (theme toggle, `--wy-accent`/`--wy-radius`, `checkbox`/`auto`/`invisible` modes, `zh`/`en`, white-label `data-brand=""`, live telemetry, `/v1/siteverify` JSON viewer, replay test, HTTP 202 degrade simulation).
-- `demo/server.mjs`: Zero-dependency Node.js 20+ demo server supporting `--mock` offline mode or proxying to `http://127.0.0.1:18765`.
-- `bench/benchmark.mjs`: Zero-dependency Node.js 20+ benchmark script supporting `--offline-pow` and live HTTP server testing (`--url`, `--sitekey`, `--secret`, `--concurrency`, `--duration`).
+## Widget & Server Verification Contract
+- Script URL: `/v1/public/widget.js` (alias `/v1/widget.js`; hosted at `https://captcha.wenpai.net/v1/public/widget.js` and `https://captcha.wuyan.org/v1/public/widget.js`).
+- Measured size: `5.7 KB (gzip)` / `12.1 KB (minified)` (`web/wordyeah-challenge.min.js`: `12,354 B raw`, `5,818 B gzip`).
+- Auto-init HTML attribute: `data-wordyeah-challenge` with `data-sitekey="<sitekey>"` (plain CSS classes without `data-wordyeah-challenge` do not auto-initialize).
+- Default submitted hidden field: `wordyeah-token` (override via `data-input-name`).
+- Public challenge endpoints: `POST /v1/public/challenge/issue` (alias `/v1/challenge`) and `POST /v1/public/challenge/degrade` (alias `/v1/degrade`, HTTP `202`).
+- Server verification endpoint: `POST /v1/siteverify` (aliases `/v1/public/challenge/verify`, `/v1/verify`).
+- AI Agent discovery: `GET /.well-known/wordyeah-agent.json` and `GET /.well-known/http-message-signatures-directory`.
+
+## Go-Native Edge Shield & Subnet Risk Feedback
+- Trust boundary: all `/v1/edge/*` endpoints require the direct TCP peer to match `WORDYEAH_TRUSTED_PROXIES` (otherwise HTTP `403 trusted_proxy_required`).
+- `GET/HEAD /v1/edge/check`: Nginx `auth_request` / Caddy `forward_auth` check (`200` allow, `401` challenge required).
+- `GET/HEAD /v1/edge/challenge`: serves `202` HTML PoW interstitial for browser `GET/HEAD` navigations, or `403 {"error":"edge_challenge_required","reload_required":true}` for non-safe methods and AJAX/JSON requests.
+- `POST /v1/edge/pass`: redeems solved PoW token once and sets `HttpOnly` host-bound `wy_edge_clearance` cookie.
+- `ANY /v1/edge/honeypot`: returns `404` and applies `+45` risk boost (`30m` TTL) to the caller's masked IPv4 `/24` or IPv6 `/64` prefix.
+- `POST /internal/v1/risk/feedback`: HMAC-authenticated (`X-WordYeah-Signature`) subnet feedback (`low=15`, `medium=30`, `high=45`, HTTP `202`).
+
+## Official SDKs (8) & Native Integrations (2)
+- `sdk/go`: `github.com/wordyeah/wordyeah-captcha/sdk/go`
+- `sdk/php`: `wordyeah/captcha-sdk`
+- `sdk/python`: `wordyeah-captcha`
+- `sdk/typescript`: `@wordyeah/captcha-sdk`
+- `sdk/react`: `@wordyeah/captcha-react`
+- `sdk/vue`: `@wordyeah/captcha-vue`
+- `sdk/agent-fetch`: `@wordyeah/agent-fetch`
+- `sdk/python-agent`: `wordyeah_agent.py`
+- `integrations/discourse-wordyeah-captcha`: Discourse signup guard protecting `POST /u` new user registration with dual-node failover and 3s fail-open.
+- `integrations/openresty-edge-shield`: OpenResty Lua suite (`wordyeah_edge_shield.lua` `v0.2.0`) with pure-Lua JA4/JA4H fingerprinting (`wordyeah_ja4.lua`), search-engine crawler CIDR/rDNS verification (`wordyeah_bot_verify.lua`), and honeypot subnet feedback (`wordyeah_honeypot.lua`).
+
+## Core Documentation Map
+- `README.md` & `README.zh-CN.md`: Bilingual `v0.9.4` overview, quickstart options, widget contract, Edge Shield summary, and SDK matrix.
+- `docs/API.md`: Complete HTTP API reference covering public routes, `/v1/siteverify` (all 19 `error-codes`), `/v1/edge/*`, `/internal/v1/risk/feedback`, and environment variables.
+- `docs/ARCHITECTURE.md`: Cryptographic protocols (`wordyeah-pow-v2`, ALTCHA, Cap.js, Privacy Pass, Agent Passport / RFC 9421), adaptive rate limiting, Edge Shield flow, and replay stores.
+- `docs/WIDGET-AND-SDK.md`: Widget attributes, CSS custom properties, DOM events, 8 official SDK guides, and 2 native integrations.
+- `docs/DEPLOYMENT.md`: Production quickstart options, reverse proxy & Edge Shield templates, systemd hardening, and `WORDYEAH_TRUSTED_PROXIES` security rules.
+- `docs/MIGRATION-FROM-TURNSTILE.md`: 5-minute migration and zero-downtime dual-mode (`verifyTurnstileOrWordYeah`) rollout from Cloudflare Turnstile.
+- `docs/BENCHMARK.md`: Reproducible offline PoW and live HTTP server benchmarks.
+- `docs/compliance/privacy-zero-cookie.md` & `docs/compliance/wcag-2.2-aa-vpat.md`: PIPL/DSL/GDPR zero-cookie whitepaper and WCAG 2.2 AA VPAT 2.4 report.

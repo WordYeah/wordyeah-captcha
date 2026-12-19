@@ -9,7 +9,7 @@ import os
 from wordyeah_captcha import WordYeahVerifier, check_honeypot_and_timing
 
 verifier = WordYeahVerifier(
-    endpoint="https://captcha.example.com",
+    endpoint="https://captcha.wuyan.org",
     secret=os.environ["WORDYEAH_SECRET"],
     sitekey="sk_public_demo",
     timeout=5.0,
@@ -20,14 +20,14 @@ l1 = check_honeypot_and_timing(form.get("website"), int(form.get("rendered_at_ms
 if not l1.ok:
     raise PermissionError(l1.reason)
 
-result = verifier.verify(form.get("cf-turnstile-response", ""), remote_ip=client_ip)
+result = verifier.verify(form.get("wordyeah-token", ""), remote_ip=client_ip)
 if not result.success:
     raise PermissionError(result.error_codes)
 ```
 
 ## 5-Minute Migration from Cloudflare Turnstile
 
-Replace the Turnstile endpoint with `https://captcha.example.com/v1/siteverify` or use `verify_turnstile_or_wordyeah()` during a phased migration:
+Replace the Turnstile endpoint with `https://captcha.wuyan.org/v1/siteverify` or use `verify_turnstile_or_wordyeah()` during a phased migration:
 
 ```python
 result = verifier.verify_turnstile_or_wordyeah(

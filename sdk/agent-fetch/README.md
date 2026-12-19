@@ -22,11 +22,11 @@ const agentFetch = createAgentFetch({
   rfc9421: {
     keyId: "agent-prod-key-1",
     privateKeyPem: process.env.AGENT_ED25519_PRIVATE_KEY_PEM,
-    signatureAgent: "https://agent.example.com"
+    signatureAgent: "https://your-site.org"
   }
 });
 
-const response = await agentFetch("https://api.example.com/v1/search", {
+const response = await agentFetch("https://your-site.org", {
   method: "POST",
   headers: { "Content-Type": "application/json" },
   body: JSON.stringify({ q: "wordyeah" })
@@ -56,10 +56,10 @@ Signs an outbound HTTP request with an Ed25519 private key and returns an HTTP h
 ```js
 const sigHeaders = signRFC9421Request({
   method: "GET",
-  url: "https://api.example.com/v1/items",
+  url: "https://your-site.org",
   keyId: "agent-prod-key-1",
   privateKeyPem: process.env.AGENT_ED25519_PRIVATE_KEY_PEM,
-  signatureAgent: "https://agent.example.com"
+  signatureAgent: "https://your-site.org"
 });
 ```
 

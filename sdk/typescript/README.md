@@ -8,7 +8,7 @@ Zero-dependency Node.js 18+ ESM server-side verification SDK for WordYeah Captch
 import { WordYeahVerifier, checkHoneypotAndTiming } from '@wordyeah/captcha-sdk';
 
 const verifier = new WordYeahVerifier({
-  endpoint: 'https://captcha.example.com',
+  endpoint: 'https://captcha.wuyan.org',
   secret: process.env.WORDYEAH_SECRET,
   sitekey: 'sk_public_demo',
   timeoutMs: 5000,
@@ -20,7 +20,7 @@ if (!l1.ok) {
   return res.status(400).json({ error: l1.reason });
 }
 
-const result = await verifier.verify(req.body['cf-turnstile-response'], req.ip);
+const result = await verifier.verify(req.body['wordyeah-token'], req.ip);
 if (!result.success) {
   return res.status(403).json({ error: result.errorCodes });
 }
@@ -28,7 +28,7 @@ if (!result.success) {
 
 ## 5-Minute Migration from Cloudflare Turnstile
 
-Point `endpoint` to `https://captcha.example.com/v1/siteverify` or use `verifyTurnstileOrWordYeah()` during rollout:
+Point `endpoint` to `https://captcha.wuyan.org/v1/siteverify` or use `verifyTurnstileOrWordYeah()` during rollout:
 
 ```js
 const result = await verifier.verifyTurnstileOrWordYeah(token, req.ip, {

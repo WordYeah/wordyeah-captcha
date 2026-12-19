@@ -17,7 +17,7 @@ import (
 
 func verifyForm(ctx context.Context, token, remoteIP string) bool {
 	v, err := wordyeah.NewVerifier(wordyeah.Config{
-		Endpoint: "https://captcha.example.com",
+		Endpoint: "https://captcha.wuyan.org",
 		Secret:   os.Getenv("WORDYEAH_SECRET"),
 		Sitekey:  "sk_public_demo",
 		Timeout:  5 * time.Second,
@@ -33,7 +33,7 @@ func verifyForm(ctx context.Context, token, remoteIP string) bool {
 
 ## 5-Minute Migration from Cloudflare Turnstile
 
-Point `Endpoint` to `https://captcha.example.com/v1/siteverify` or use `VerifyTurnstileOrWordYeah` during migration:
+Point `Endpoint` to `https://captcha.wuyan.org/v1/siteverify` or use `VerifyTurnstileOrWordYeah` during migration:
 
 ```go
 res := v.VerifyTurnstileOrWordYeah(ctx, token, remoteIP, wordyeah.TurnstileFallbackConfig{
