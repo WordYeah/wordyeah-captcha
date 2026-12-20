@@ -31,7 +31,20 @@ import (
 const (
 	maxBodyBytes         = 32 * 1024
 	HeaderAutoPilotState = "X-WordYeah-AutoPilot-State"
+	HeaderSelfCheck      = "X-WordYeah-Self-Check"
+	SelfCheckAction      = "wy_self_check"
 )
+
+func isSelfCheckRequest(r *http.Request, action string) bool {
+	if r != nil {
+		for _, v := range r.Header.Values(HeaderSelfCheck) {
+			if strings.TrimSpace(v) == "1" {
+				return true
+			}
+		}
+	}
+	return strings.TrimSpace(action) == SelfCheckAction
+}
 
 type widgetAsset struct {
 	raw  []byte
@@ -245,6 +258,7 @@ type degradeRequest struct {
 	Provider string `json:"provider"`
 	Scene    string `json:"scene"`
 	Reason   string `json:"reason"`
+	Action   string `json:"action,omitempty"`
 }
 
 type degradeResponse struct {
@@ -589,6 +603,7 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 	applyCORSHeaders(w, r, sk)
 
 	now := s.nowFunc()
+	selfCheck := isSelfCheckRequest(r, req.Action)
 	clientIP := s.cfg.ExtractClientIP(r)
 	whitelisted := s.cfg.IsWhitelistedIP(clientIP)
 	decision := s.limiter.Evaluate(
@@ -601,9 +616,11 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 	)
 	if !decision.Allowed {
 		s.metrics.IncRateLimited()
-		s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRateLimited, 0, now)
-		if rec := s.getUsage(); rec != nil {
-			rec.RecordRateLimited(sk.Sitekey, now)
+		if !selfCheck {
+			s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRateLimited, 0, now)
+			if rec := s.getUsage(); rec != nil {
+				rec.RecordRateLimited(sk.Sitekey, now)
+			}
 		}
 		w.Header().Set("Retry-After", strconv.Itoa(decision.RetryAfterSec))
 		if wantsProblemJSON(r) {
@@ -687,16 +704,20 @@ func (s *Server) handleIssue(w http.ResponseWriter, r *http.Request) {
 
 	s.metrics.IncIssued()
 	s.metrics.IncIssueRiskTier(string(riskTier))
-	if !decision.Whitelisted {
-		s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeIssued, 0, now)
-	}
-	if rec := s.getUsage(); rec != nil {
-		rec.RecordIssued(sk.Sitekey, now)
+	if !selfCheck {
+		if !decision.Whitelisted {
+			s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeIssued, 0, now)
+		}
+		if rec := s.getUsage(); rec != nil {
+			rec.RecordIssued(sk.Sitekey, now)
+		}
 	}
 	if decision.Tier > 0 {
 		s.metrics.IncEscalations()
-		if rec := s.getUsage(); rec != nil {
-			rec.RecordEscalated(sk.Sitekey, now)
+		if !selfCheck {
+			if rec := s.getUsage(); rec != nil {
+				rec.RecordEscalated(sk.Sitekey, now)
+			}
 		}
 	}
 
@@ -757,9 +778,11 @@ func (s *Server) handleDegrade(w http.ResponseWriter, r *http.Request) {
 
 	now := s.nowFunc()
 	s.metrics.IncDegraded()
-	s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeDegraded, 0, now)
-	if rec := s.getUsage(); rec != nil {
-		rec.RecordDegraded(sk.Sitekey, now)
+	if !isSelfCheckRequest(r, req.Action) {
+		s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeDegraded, 0, now)
+		if rec := s.getUsage(); rec != nil {
+			rec.RecordDegraded(sk.Sitekey, now)
+		}
 	}
 	writeJSON(w, http.StatusAccepted, degradeResponse{
 		Status:          "pending_moderation",

@@ -416,3 +416,219 @@ func TestServerUsageAggregatorAvgSolveMs(t *testing.T) {
 		t.Fatalf("expected verified=2 avg_solve_ms=2000, got %+v", b)
 	}
 }
+
+func TestSelfCheckTrafficIsolationPreservesSecurityAndSkipsUsageAndAutoPilot(t *testing.T) {
+	srv, ms := newTestServer(t, "hmac-self-check-test", nil)
+	defer ms.Close()
+
+	st, err := controlplane.BuildRuntimeState(controlplane.SnapshotPayload{
+		SchemaVersion: 1,
+		Revision:      1,
+		Sitekeys: []config.SitekeyConfig{
+			{
+				Sitekey:            "wy_sc",
+				Secret:             "sec_sc",
+				Enabled:            boolPtr(true),
+				Provider:           wycrypto.ProviderAltcha,
+				AllowedOrigins:     []string{"https://console.wuyan.org"},
+				RequireOrigin:      true,
+				MaxNumber:          1000,
+				Difficulty:         2,
+				TTLSeconds:         300,
+				RateLimitPerMinute: 200,
+				AutoPilotEnabled:   true,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildRuntimeState: %v", err)
+	}
+	srv.SetRuntimeState(st)
+
+	fixedNow := time.Date(2026, 12, 20, 9, 30, 0, 0, time.UTC)
+	srv.nowFunc = func() time.Time { return fixedNow }
+
+	var (
+		mu      sync.Mutex
+		batches []controlplane.UsageBatch
+	)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var b controlplane.UsageBatch
+		_ = json.Unmarshal(raw, &b)
+		mu.Lock()
+		batches = append(batches, b)
+		mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer ts.Close()
+
+	agg := controlplane.NewUsageAggregator(config.ControlPlaneConfig{
+		URL:        ts.URL,
+		Token:      "tok",
+		HMACSecret: "sec",
+		NodeID:     "node-selfcheck-01",
+	})
+	srv.SetUsageRecorder(agg)
+
+	// 1. Disallowed origin MUST still be rejected with 403 even with X-WordYeah-Self-Check: 1.
+	badOriginReq := httptest.NewRequest(http.MethodPost, "/v1/public/challenge/issue", strings.NewReader(`{"sitekey":"wy_sc"}`))
+	badOriginReq.RemoteAddr = "198.51.100.10:12345"
+	badOriginReq.Header.Set("Origin", "https://evil.invalid")
+	badOriginReq.Header.Set(HeaderSelfCheck, "1")
+	badOriginRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(badOriginRec, badOriginReq)
+	if badOriginRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for disallowed origin on self-check, got %d", badOriginRec.Code)
+	}
+
+	// 2. X-WordYeah-Self-Check: 1 full issue -> solve -> verify -> replay reject -> degrade flow.
+	issueHdrReq := httptest.NewRequest(http.MethodPost, "/v1/public/challenge/issue", strings.NewReader(`{"sitekey":"wy_sc"}`))
+	issueHdrReq.RemoteAddr = "198.51.100.10:12346"
+	issueHdrReq.Header.Set("Origin", "https://console.wuyan.org")
+	issueHdrReq.Header.Set(HeaderSelfCheck, "1")
+	issueHdrRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(issueHdrRec, issueHdrReq)
+	if issueHdrRec.Code != http.StatusOK {
+		t.Fatalf("self-check header issue failed: %d %s", issueHdrRec.Code, issueHdrRec.Body.String())
+	}
+	var issuedHdr map[string]any
+	_ = json.Unmarshal(issueHdrRec.Body.Bytes(), &issuedHdr)
+	tokHdr := solveAltchaChallenge(t, issuedHdr["challenge"].(map[string]any))
+
+	// Invalid secret MUST still fail verification.
+	badSecForm := url.Values{"secret": {"wrong_secret"}, "sitekey": {"wy_sc"}, "response": {tokHdr}}
+	badSecReq := httptest.NewRequest(http.MethodPost, "/v1/siteverify", strings.NewReader(badSecForm.Encode()))
+	badSecReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	badSecReq.Header.Set(HeaderSelfCheck, "1")
+	badSecRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(badSecRec, badSecReq)
+	var badSecOut map[string]any
+	_ = json.Unmarshal(badSecRec.Body.Bytes(), &badSecOut)
+	if badSecOut["success"] != false || badSecOut["reason"] != "invalid_input_secret" {
+		t.Fatalf("expected invalid_input_secret on bad secret self-check, got %+v", badSecOut)
+	}
+
+	// Valid verify with X-WordYeah-Self-Check: 1 succeeds.
+	verForm := url.Values{"secret": {"sec_sc"}, "response": {tokHdr}, "solve_ms": {"1"}}
+	verHdrReq := httptest.NewRequest(http.MethodPost, "/v1/siteverify", strings.NewReader(verForm.Encode()))
+	verHdrReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	verHdrReq.Header.Set(HeaderSelfCheck, "1")
+	verHdrRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(verHdrRec, verHdrReq)
+	var verHdrOut map[string]any
+	_ = json.Unmarshal(verHdrRec.Body.Bytes(), &verHdrOut)
+	if verHdrOut["success"] != true || verHdrOut["verified"] != true {
+		t.Fatalf("expected verified=true on self-check header verify, got %+v", verHdrOut)
+	}
+
+	// Replay of the same self-check token MUST still be rejected by ReplayStore.
+	repHdrReq := httptest.NewRequest(http.MethodPost, "/v1/siteverify", strings.NewReader(verForm.Encode()))
+	repHdrReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	repHdrReq.Header.Set(HeaderSelfCheck, "1")
+	repHdrRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(repHdrRec, repHdrReq)
+	var repHdrOut map[string]any
+	_ = json.Unmarshal(repHdrRec.Body.Bytes(), &repHdrOut)
+	if repHdrOut["success"] != false || repHdrOut["reason"] != "challenge_replayed_or_unknown" {
+		t.Fatalf("expected replay rejection on self-check token, got %+v", repHdrOut)
+	}
+
+	// Repeated self-check rejections + degrade MUST NOT trigger AutoPilot escalation or subnet feedback.
+	for i := 0; i < 45; i++ {
+		badTokForm := url.Values{"secret": {"sec_sc"}, "response": {"invalid-token"}}
+		r := httptest.NewRequest(http.MethodPost, "/v1/siteverify", strings.NewReader(badTokForm.Encode()))
+		r.RemoteAddr = "198.51.100.10:12347"
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.Header.Set(HeaderSelfCheck, "1")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, r)
+	}
+	degReq := httptest.NewRequest(http.MethodPost, "/v1/public/challenge/degrade", strings.NewReader(`{"sitekey":"wy_sc","reason":"timeout"}`))
+	degReq.Header.Set("Origin", "https://console.wuyan.org")
+	degReq.Header.Set(HeaderSelfCheck, "1")
+	degRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(degRec, degReq)
+	if degRec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 on self-check degrade, got %d", degRec.Code)
+	}
+
+	// 3. Action="wy_self_check" flow WITHOUT X-WordYeah-Self-Check header on issue or verify.
+	issueActReq := httptest.NewRequest(http.MethodPost, "/v1/public/challenge/issue", strings.NewReader(`{"sitekey":"wy_sc","action":"wy_self_check"}`))
+	issueActReq.RemoteAddr = "198.51.100.10:12348"
+	issueActReq.Header.Set("Origin", "https://console.wuyan.org")
+	issueActRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(issueActRec, issueActReq)
+	if issueActRec.Code != http.StatusOK {
+		t.Fatalf("wy_self_check action issue failed: %d", issueActRec.Code)
+	}
+	if st := issueActRec.Header().Get(HeaderAutoPilotState); st != "normal" {
+		t.Fatalf("expected AutoPilot state to remain normal after self-check probes, got %q", st)
+	}
+	var issuedAct map[string]any
+	_ = json.Unmarshal(issueActRec.Body.Bytes(), &issuedAct)
+	tokAct := solveAltchaChallenge(t, issuedAct["challenge"].(map[string]any))
+
+	verActForm := url.Values{"secret": {"sec_sc"}, "response": {tokAct}}
+	verActReq := httptest.NewRequest(http.MethodPost, "/v1/siteverify", strings.NewReader(verActForm.Encode()))
+	verActReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	verActRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(verActRec, verActReq)
+	var verActOut map[string]any
+	_ = json.Unmarshal(verActRec.Body.Bytes(), &verActOut)
+	if verActOut["success"] != true || verActOut["action"] != SelfCheckAction {
+		t.Fatalf("expected verified action=wy_self_check, got %+v", verActOut)
+	}
+
+	// Flush UsageAggregator: heartbeat batch may be emitted, but ZERO usage buckets should be recorded for self-check traffic.
+	if err := agg.FlushOnce(context.Background()); err != nil {
+		t.Fatalf("FlushOnce after self-check: %v", err)
+	}
+	mu.Lock()
+	totalSelfCheckBuckets := 0
+	for _, b := range batches {
+		totalSelfCheckBuckets += len(b.Buckets)
+	}
+	mu.Unlock()
+	if totalSelfCheckBuckets != 0 {
+		t.Fatalf("expected 0 usage buckets from self-check traffic, got %+v", batches)
+	}
+	apStats := srv.AutoPilot().StatsAt(fixedNow)
+	if apStats.ElevatedCount != 0 || apStats.UnderAttackCount != 0 {
+		t.Fatalf("expected AutoPilot 0 elevated / 0 under_attack sites, got %+v", apStats)
+	}
+	if boost := srv.FeedbackStore().RiskBoost(parseRemotePeerAddr("198.51.100.10:12346"), fixedNow); boost != 0 {
+		t.Fatalf("expected 0 subnet feedback boost from self-check traffic, got %d", boost)
+	}
+
+	// 4. Security check: submitting a wy_self_check token against a non-self-check expected_action ("login")
+	// without X-WordYeah-Self-Check header MUST reject with action_mismatch AND record rejection in UsageAggregator.
+	issueAct2 := httptest.NewRequest(http.MethodPost, "/v1/public/challenge/issue", strings.NewReader(`{"sitekey":"wy_sc","action":"wy_self_check"}`))
+	issueAct2.RemoteAddr = "198.51.100.10:12349"
+	issueAct2.Header.Set("Origin", "https://console.wuyan.org")
+	issueAct2Rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(issueAct2Rec, issueAct2)
+	var issuedAct2 map[string]any
+	_ = json.Unmarshal(issueAct2Rec.Body.Bytes(), &issuedAct2)
+	tokAct2 := solveAltchaChallenge(t, issuedAct2["challenge"].(map[string]any))
+
+	mismatchForm := url.Values{"secret": {"sec_sc"}, "response": {tokAct2}, "expected_action": {"login"}}
+	mismatchReq := httptest.NewRequest(http.MethodPost, "/v1/siteverify", strings.NewReader(mismatchForm.Encode()))
+	mismatchReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	mismatchRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(mismatchRec, mismatchReq)
+	var mismatchOut map[string]any
+	_ = json.Unmarshal(mismatchRec.Body.Bytes(), &mismatchOut)
+	if mismatchOut["success"] != false || mismatchOut["reason"] != "action_mismatch" {
+		t.Fatalf("expected action_mismatch when wy_self_check token used for expected_action=login, got %+v", mismatchOut)
+	}
+	if err := agg.FlushOnce(context.Background()); err != nil {
+		t.Fatalf("FlushOnce after mismatch: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	lastBatch := batches[len(batches)-1]
+	if len(lastBatch.Buckets) != 1 || lastBatch.Buckets[0].Rejected != 1 || lastBatch.Buckets[0].Issued != 0 {
+		t.Fatalf("expected exactly 1 rejected count (and 0 issued) on cross-action abuse, got %+v", lastBatch)
+	}
+}

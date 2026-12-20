@@ -132,9 +132,10 @@
     throw { code: "unsolved" };
   }
 
-  function wk(code, ms, start) {
+  function wk(fn, bd, er, ms, start) {
     var U = g.URL;
     if (!(g.Worker && g.Blob && U && U.createObjectURL)) return Promise.reject(1);
+    var code = "var sha=" + sha + ",sh=" + sh + ",fn=" + fn + ";onmessage=async e=>{var d=e.data;postMessage([2]);try{postMessage(" + bd + ")}catch(k){postMessage([" + er + "k&&k.code?k:1])}}";
     var u = U.createObjectURL(new g.Blob([code], { type: "application/javascript" }));
     return new Promise((r, j) => {
       var t, ak = 0, ws = [], cl = 0, end = N() + ms;
@@ -167,8 +168,7 @@
   }
 
   var W = (c, ms, sx) => wk(
-    "var sha=" + sha + ",sh=" + sh + ";onmessage=async e=>{postMessage([2]);try{postMessage([await(" + core + ")(e.data[0],e.data[1],0,e.data[2])])}catch(k){postMessage([0,k&&k.code?k:1])}}",
-    ms,
+    core, "[await fn(d[0],d[1],0,d[2])]", "0,", ms,
     (spawn, r, fl, x) => spawn((_, m) => { x(); m && m[0] ? r(m[0]) : fl(m ? m[1] : 1); }).postMessage([c, ms, sx])
   );
 
@@ -193,7 +193,7 @@
   }
 
   async function coreV2(c, ms, y, sx) {
-    var chs = c.challenges || [], cnt = +c.count || chs.length, sm = +c.submax || 5e4, sl = c.salt || "", end = Date.now() + ms;
+    var chs = c.challenges || [], cnt = +c.count || chs.length, sm = +c.submax || 5e4, sl = c.salt || "", end = N() + ms;
     if (!cnt || chs.length < cnt) throw { code: "unsolved" };
     for (var sol = new Array(cnt), i = 0; i < cnt; i++) {
       sol[i] = await subV2(i, sl, chs[i], sm, end, y);
@@ -206,8 +206,7 @@
     var chs = c.challenges || [], cnt = +c.count || chs.length, sm = +c.submax || 5e4, sl = c.salt || "";
     if (!cnt || chs.length < cnt) return Promise.reject({ code: "unsolved" });
     return wk(
-      "var sha=" + sha + ",sh=" + sh + ",fn=" + subV2 + ";onmessage=async e=>{var d=e.data;postMessage([2]);try{postMessage([1,d[0],await fn(d[0],d[1],d[2],d[3],d[4])])}catch(k){postMessage([0,d[0],k&&k.code?k:1])}}",
-      ms,
+      subV2, "[1,d[0],await fn(d[0],d[1],d[2],d[3],d[4])]", "0,d[0],", ms,
       (spawn, r, fl, x, end) => {
         var nx = 0, dn = 0, sol = new Array(cnt);
         var ps = Math.max(1, Math.min((g.navigator && g.navigator.hardwareConcurrency) || 2, 4, cnt));
@@ -237,14 +236,14 @@
     var B0 = k => (k = G(k), k === true || k == "true");
     var nc = G("nonce"), lg = L(G("lang") || "auto");
     var z = lg == "auto" ? !L((d.documentElement && d.documentElement.lang) || (g.navigator && g.navigator.language) || "zh").indexOf("zh") : lg == "zh";
-    var T = (z ? "点击验证|验证中|验证已通过|验证失败，点击重试|兼容验证|无言验证" : "Click to verify|Verifying|Verified|Failed, click to retry|Fallback|WordYeah").split("|");
+    var T = (z ? "点击验证|验证中|验证已通过|验证失败，点击重试|兼容验证|无言核验" : "Click to verify|Verifying|Verified|Failed, click to retry|Fallback|WordYeah").split("|");
     var th = L(G("theme")), md = L(G("mode") || (B0("auto") ? "auto" : ""));
     var id = "wyc-" + (++Q), sid = id + "-s", sk = G("sitekey") || "";
     var ep = G("endpoint") || G("issueUrl") || "/v1/public/challenge/issue";
     var fep = fb(ep, G("fallbackEndpoint") || "");
     var dep = G("degradeEndpoint") || ep.replace("issue", "degrade");
     var nm = G("inputName") || "wordyeah-token";
-    var br = B0("whitelabel") ? "" : (G("brand") != null ? G("brand") : T[5]);
+    var wl = B0("whitelabel"), br = wl ? "" : (G("brand") != null ? G("brand") : T[5]);
     var rm = +G("timeoutMs"), fms = rm > 0 ? rm : 3500, sms = rm > 0 ? rm : 5e3;
     var fc = B0("failClosed"), rp = G("provider") || "", ra = G("action");
     var ac = (typeof ra == "string" ? ra : "").replace(/[^\w.:-]/g, "").slice(0, 64);
@@ -253,6 +252,9 @@
     if (md != "auto" && md != "invisible") md = "checkbox";
     el.style.display = md == "invisible" ? "none" : "block";
     el.style.width = "100%";
+    A(el, "data-wy-mode", md);
+    A(el, "data-wy-whitelabel", wl);
+    A(el, "data-wy-brand", br);
 
     var sr = el.shadowRoot || (typeof el.attachShadow == "function" ? el.attachShadow({ mode: "open" }) : null);
     var ht = '<div class="wy-challenge wyc" t="' + th + '" m="' + md + '"><button type="button" role="checkbox" aria-checked="false" aria-describedby="' + sid + '" tabindex="0"><i class="wyi" aria-hidden="true"></i><span id="' + sid + '" role="status" aria-live="polite"></span></button><span class="wyb"><span></span></span>';
@@ -272,7 +274,7 @@
     var oi = e => { if (e && e.isTrusted === true) it = true; }, po = { passive: true };
     var em = (n, x) => el.dispatchEvent(new g.CustomEvent("wordyeah:" + n, { detail: x, bubbles: true }));
     var ss = (k, t, x) => {
-      A(b, "s", k); st.textContent = t; u.disabled = !!x;
+      A(b, "s", k); A(el, "data-wy-state", k); st.textContent = t; u.disabled = !!x;
       A(u, "aria-busy", k == "busy"); A(u, "aria-checked", k == "ok"); A(u, "aria-invalid", k == "err");
     };
     ["pointerdown", "keydown", "focusin"].forEach(v => [d, el, u].forEach(t => t.addEventListener && t.addEventListener(v, oi, po)));

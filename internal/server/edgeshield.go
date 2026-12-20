@@ -479,7 +479,7 @@ func (s *Server) handleEdgeHoneypot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	clientIP := s.cfg.ExtractClientIP(r)
-	if s.feedback != nil && clientIP.IsValid() && !s.cfg.IsTrustedProxy(clientIP) {
+	if !isSelfCheckRequest(r, r.URL.Query().Get("action")) && s.feedback != nil && clientIP.IsValid() && !s.cfg.IsTrustedProxy(clientIP) {
 		bot := edgeshield.VerifySearchBot(r.Header.Get("User-Agent"), clientIP)
 		if !bot.Verified {
 			s.feedback.RecordIP(clientIP, 45, 30*time.Minute, s.nowFunc())

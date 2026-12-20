@@ -51,7 +51,7 @@ func RenderInterstitialHTML(token, nonce string, difficulty int, passEndpoint, a
 		}
 	}
 
-	title := "Security Verification · WordYeah"
+	title := "Security Verification · WordYeah Edge Shield"
 	heading := "Verifying your connection"
 	desc := "Edge protection is running a brief background check before opening this page."
 	statusInit := "Computing proof of work..."
@@ -66,7 +66,7 @@ func RenderInterstitialHTML(token, nonce string, difficulty int, passEndpoint, a
 
 	if isZH {
 		langAttr = "zh-CN"
-		title = "安全连接核验 · 无言验证"
+		title = "安全连接核验 · 无言静盾"
 		heading = "正在核验当前连接"
 		desc = "边缘防护正在后台完成轻量安全核验，完成后将自动进入页面。"
 		statusInit = "正在完成浏览器安全计算..."
@@ -82,6 +82,7 @@ func RenderInterstitialHTML(token, nonce string, difficulty int, passEndpoint, a
 <html lang="%s"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow">
+<meta name="wordyeah-edgeshield" content="1">
 <title>%s</title>
 <style%s>
 :root{color-scheme:light dark}
@@ -96,7 +97,7 @@ p{margin:0 0 18px;font-size:13.5px;color:#575752;line-height:1.55}
 .ft{margin-top:18px;font-size:11px;color:#9a9a92}
 @media(prefers-color-scheme:dark){body{background:#181817;color:#eeeeea}.card{background:#22211f;border-color:#343330}.p,p{color:#a8a8a0}.bar{background:#343330}.fill{background:#e5e5df}.st{color:#b4b4ac}.rb{background:#e5e5df;color:#181817}}
 </style></head><body>
-<main class="card" role="status" aria-live="polite">
+<main class="card" data-wordyeah-edgeshield="1" role="status" aria-live="polite">
 <h1>%s</h1>
 <p>%s</p>
 <div class="bar"><div class="fill" id="f"></div></div>

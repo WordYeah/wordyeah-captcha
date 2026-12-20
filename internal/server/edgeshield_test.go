@@ -158,6 +158,9 @@ func TestEdgeShieldEndToEndFlow(t *testing.T) {
 		t.Fatalf("expected 202 challenge HTML, got %d", rec.Code)
 	}
 	html := rec.Body.String()
+	if !strings.Contains(html, "<title>安全连接核验 · 无言静盾</title>") || !strings.Contains(html, `<meta name="wordyeah-edgeshield" content="1">`) || !strings.Contains(html, `data-wordyeah-edgeshield="1"`) {
+		t.Fatalf("expected 无言静盾 title and wordyeah-edgeshield semantic markers in interstitial HTML")
+	}
 	mTok := regexp.MustCompile(`var T="([^"]+)",N="([^"]+)"`).FindStringSubmatch(html)
 	if len(mTok) != 3 {
 		t.Fatalf("could not extract token/nonce from interstitial HTML")
@@ -215,7 +218,32 @@ func TestEdgeShieldEndToEndFlow(t *testing.T) {
 		t.Fatalf("expected 200 valid_clearance with cookie, got %d (%s)", rec.Code, rec.Header().Get("X-WordYeah-Edge-Decision"))
 	}
 
-	// 7. Honeypot hit escalates the entire /24 subnet so even a clean browser UA from that /24 gets challenged.
+	// 7. Self-check probe on /v1/edge/honeypot returns 404 without poisoning the /24 subnet,
+	// whereas a real scraper honeypot hit escalates the entire /24 subnet.
+	scTrapReq := httptest.NewRequest(http.MethodGet, "/v1/edge/honeypot", nil)
+	scTrapReq.RemoteAddr = "127.0.0.1:40010"
+	scTrapReq.Header.Set("X-Forwarded-For", "114.80.10.99")
+	scTrapReq.Header.Set(HeaderSelfCheck, "1")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, scTrapReq)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 from self-check /v1/edge/honeypot, got %d", rec.Code)
+	}
+	afterScTrap := httptest.NewRequest(http.MethodGet, "/v1/edge/check", nil)
+	afterScTrap.RemoteAddr = "127.0.0.1:40010"
+	afterScTrap.Header.Set("X-Original-Host", "library.cocobook.com")
+	afterScTrap.Header.Set("X-Original-URI", "/document/CB-000760")
+	afterScTrap.Header.Set("X-Forwarded-For", "114.80.10.20")
+	afterScTrap.Header.Set("X-SSL-Protocol", "TLSv1.3")
+	afterScTrap.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
+	afterScTrap.Header.Set("Accept-Language", "zh-CN")
+	afterScTrap.Header.Set("Sec-Fetch-Mode", "navigate")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, afterScTrap)
+	if rec.Code != http.StatusOK || rec.Header().Get("X-WordYeah-Edge-Decision") != "low_risk_pass" {
+		t.Fatalf("expected self-check honeypot probe not to poison /24 subnet, got %d (%s)", rec.Code, rec.Header().Get("X-WordYeah-Edge-Decision"))
+	}
+
 	trapReq := httptest.NewRequest(http.MethodGet, "/v1/edge/honeypot", nil)
 	trapReq.RemoteAddr = "127.0.0.1:40010"
 	trapReq.Header.Set("X-Forwarded-For", "114.80.10.99")

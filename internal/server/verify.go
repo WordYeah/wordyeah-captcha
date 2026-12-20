@@ -249,11 +249,13 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 	now := s.nowFunc()
 	secret := strings.TrimSpace(req.Secret)
 	sitekeyOpt := strings.TrimSpace(req.Sitekey)
+	expectedAction := req.effectiveExpectedAction()
+	selfCheck := isSelfCheckRequest(r, expectedAction)
 
 	sk, ok := s.verifySecret(secret, sitekeyOpt, now)
 	if !ok {
 		s.metrics.IncRejected()
-		if sitekeyOpt != "" {
+		if !selfCheck && sitekeyOpt != "" {
 			if rec := s.getUsage(); rec != nil {
 				rec.RecordRejected(sitekeyOpt, now)
 			}
@@ -264,8 +266,10 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 
 	if sk.Suspended {
 		s.metrics.IncRejected()
-		if rec := s.getUsage(); rec != nil {
-			rec.RecordRejected(sk.Sitekey, now)
+		if !selfCheck {
+			if rec := s.getUsage(); rec != nil {
+				rec.RecordRejected(sk.Sitekey, now)
+			}
 		}
 		writeJSON(w, http.StatusOK, buildVerifyResponse(false, "sitekey_suspended", "", sk.Provider, sk.PrimaryHostname, now, errSitekeySuspended))
 		return
@@ -273,7 +277,6 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 
 	rawToken := req.extractToken()
 	rawTokenStr, _ := rawToken.(string)
-	expectedAction := req.effectiveExpectedAction()
 
 	// Agent Passport / RFC 9421 fast path.
 	agentPassHeader := strings.TrimSpace(r.Header.Get(agentpass.HeaderAgentPass))
@@ -291,9 +294,11 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 
 	if rawToken == nil {
 		s.metrics.IncRejected()
-		s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
-		if rec := s.getUsage(); rec != nil {
-			rec.RecordRejected(sk.Sitekey, now)
+		if !selfCheck {
+			s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
+			if rec := s.getUsage(); rec != nil {
+				rec.RecordRejected(sk.Sitekey, now)
+			}
 		}
 		if wantsProblemJSON(r) {
 			writeProblemJSON(w, r, newPowRequiredProblem(r, sk.Sitekey, "missing_input_response"))
@@ -308,11 +313,16 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 	}
 
 	res := s.challenge.VerifyPayload(rawToken, sk.Provider, sk.Sitekey, now)
+	if res.Valid && expectedAction == "" && isSelfCheckRequest(r, res.Action) {
+		selfCheck = true
+	}
 	if !res.Valid {
 		s.metrics.IncRejected()
-		s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
-		if rec := s.getUsage(); rec != nil {
-			rec.RecordRejected(sk.Sitekey, now)
+		if !selfCheck {
+			s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
+			if rec := s.getUsage(); rec != nil {
+				rec.RecordRejected(sk.Sitekey, now)
+			}
 		}
 		codes := reasonToErrorCodes[res.Reason]
 		if len(codes) == 0 {
@@ -324,9 +334,11 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 
 	if expectedAction != "" && subtle.ConstantTimeCompare([]byte(res.Action), []byte(expectedAction)) != 1 {
 		s.metrics.IncRejected()
-		s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
-		if rec := s.getUsage(); rec != nil {
-			rec.RecordRejected(sk.Sitekey, now)
+		if !selfCheck {
+			s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
+			if rec := s.getUsage(); rec != nil {
+				rec.RecordRejected(sk.Sitekey, now)
+			}
 		}
 		writeJSON(w, http.StatusOK, buildVerifyResponse(false, "action_mismatch", res.ChallengeID, res.Provider, sk.PrimaryHostname, now, errActionMismatch))
 		return
@@ -335,9 +347,11 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 	expectedPayloadHash := req.effectiveExpectedPayloadHash()
 	if expectedPayloadHash != "" && subtle.ConstantTimeCompare([]byte(res.PayloadHash), []byte(expectedPayloadHash)) != 1 {
 		s.metrics.IncRejected()
-		s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
-		if rec := s.getUsage(); rec != nil {
-			rec.RecordRejected(sk.Sitekey, now)
+		if !selfCheck {
+			s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
+			if rec := s.getUsage(); rec != nil {
+				rec.RecordRejected(sk.Sitekey, now)
+			}
 		}
 		writeJSON(w, http.StatusOK, buildVerifyResponse(false, "payload_hash_mismatch", res.ChallengeID, res.Provider, sk.PrimaryHostname, now, errPayloadHashMismatch))
 		return
@@ -354,18 +368,22 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 	consumed, err := s.store.Consume(r.Context(), res.ReplayKey, ttl)
 	if err != nil {
 		s.metrics.IncRejected()
-		s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
-		if rec := s.getUsage(); rec != nil {
-			rec.RecordRejected(sk.Sitekey, now)
+		if !selfCheck {
+			s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
+			if rec := s.getUsage(); rec != nil {
+				rec.RecordRejected(sk.Sitekey, now)
+			}
 		}
 		writeJSON(w, http.StatusOK, buildVerifyResponse(false, "internal_store_error", res.ChallengeID, res.Provider, sk.PrimaryHostname, now, errInternalError))
 		return
 	}
 	if !consumed {
 		s.metrics.IncRejected()
-		s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
-		if rec := s.getUsage(); rec != nil {
-			rec.RecordRejected(sk.Sitekey, now)
+		if !selfCheck {
+			s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
+			if rec := s.getUsage(); rec != nil {
+				rec.RecordRejected(sk.Sitekey, now)
+			}
 		}
 		writeJSON(w, http.StatusOK, buildVerifyResponse(false, "challenge_replayed_or_unknown", res.ChallengeID, res.Provider, sk.PrimaryHostname, now, errTimeoutOrDuplicate))
 		return
@@ -373,9 +391,11 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 
 	solveMs := resolveSolveMs(res, &req, sk.TTLSeconds, now)
 	s.metrics.IncVerified()
-	s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeVerified, solveMs, now)
-	if rec := s.getUsage(); rec != nil {
-		rec.RecordVerifiedWithSolveMs(sk.Sitekey, now, solveMs)
+	if !selfCheck {
+		s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeVerified, solveMs, now)
+		if rec := s.getUsage(); rec != nil {
+			rec.RecordVerifiedWithSolveMs(sk.Sitekey, now, solveMs)
+		}
 	}
 	resp := buildVerifyResponse(true, "verified", res.ChallengeID, res.Provider, sk.PrimaryHostname, now, nil)
 	resp.Action = res.Action
@@ -398,9 +418,11 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 	}
 	if solveAnomaly {
 		resp.SolveAnomaly = true
-		if rec := s.getUsage(); rec != nil {
-			if sr, ok := rec.(solveAnomalyRecorder); ok {
-				sr.RecordSolveAnomalyAt(sk.Sitekey, now)
+		if !selfCheck {
+			if rec := s.getUsage(); rec != nil {
+				if sr, ok := rec.(solveAnomalyRecorder); ok {
+					sr.RecordSolveAnomalyAt(sk.Sitekey, now)
+				}
 			}
 		}
 	}
@@ -419,7 +441,7 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 	if solveAnomaly && subnetBoost < 15 {
 		subnetBoost = 15
 	}
-	if subnetBoost > 0 && s.feedback != nil {
+	if !selfCheck && subnetBoost > 0 && s.feedback != nil {
 		if clientIP := resolveVerifyClientIP(s.cfg, r, req.RemoteIP); clientIP.IsValid() {
 			if prefix, err := adaptive.NormalizeFeedbackPrefix(netip.PrefixFrom(clientIP, clientIP.BitLen())); err == nil {
 				_ = s.feedback.RecordPrefix(prefix, subnetBoost, 10*time.Minute, now)
@@ -516,12 +538,15 @@ func resolveVerifyClientIP(cfg *config.Config, r *http.Request, remoteIP string)
 }
 
 func (s *Server) handleVerifyAgent(w http.ResponseWriter, r *http.Request, sk config.SitekeyConfig, agentPassHeader, rawTokenStr, expectedAction string, now time.Time) {
+	selfCheck := isSelfCheckRequest(r, expectedAction)
 	switch sk.EffectiveAgentPolicy() {
 	case config.AgentPolicyBlockAgents:
 		s.metrics.IncRejected()
-		s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
-		if rec := s.getUsage(); rec != nil {
-			rec.RecordRejected(sk.Sitekey, now)
+		if !selfCheck {
+			s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
+			if rec := s.getUsage(); rec != nil {
+				rec.RecordRejected(sk.Sitekey, now)
+			}
 		}
 		resp := buildVerifyResponse(false, "agent_blocked_by_policy", "", sk.Provider, sk.PrimaryHostname, now, errAgentBlocked)
 		resp.PrincipalType = "unknown_bot"
@@ -529,9 +554,11 @@ func (s *Server) handleVerifyAgent(w http.ResponseWriter, r *http.Request, sk co
 		return
 	case config.AgentPolicyPowOnly:
 		s.metrics.IncRejected()
-		s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
-		if rec := s.getUsage(); rec != nil {
-			rec.RecordRejected(sk.Sitekey, now)
+		if !selfCheck {
+			s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
+			if rec := s.getUsage(); rec != nil {
+				rec.RecordRejected(sk.Sitekey, now)
+			}
 		}
 		if wantsProblemJSON(r) {
 			writeProblemJSON(w, r, newPowRequiredProblem(r, sk.Sitekey, "agent_pow_required"))
@@ -548,9 +575,11 @@ func (s *Server) handleVerifyAgent(w http.ResponseWriter, r *http.Request, sk co
 	if agentPassHeader != "" || agentpass.IsPassportToken(rawTokenStr) {
 		if rt.AgentVerifier == nil {
 			s.metrics.IncRejected()
-			s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
-			if rec := s.getUsage(); rec != nil {
-				rec.RecordRejected(sk.Sitekey, now)
+			if !selfCheck {
+				s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
+				if rec := s.getUsage(); rec != nil {
+					rec.RecordRejected(sk.Sitekey, now)
+				}
 			}
 			resp := buildVerifyResponse(false, "agent_verifier_unconfigured", "", sk.Provider, sk.PrimaryHostname, now, errInvalidAgentPass)
 			resp.PrincipalType = "unknown_bot"
@@ -576,15 +605,21 @@ func (s *Server) handleVerifyAgent(w http.ResponseWriter, r *http.Request, sk co
 		}
 		if !attempted {
 			s.metrics.IncRejected()
-			s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
-			if rec := s.getUsage(); rec != nil {
-				rec.RecordRejected(sk.Sitekey, now)
+			if !selfCheck {
+				s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
+				if rec := s.getUsage(); rec != nil {
+					rec.RecordRejected(sk.Sitekey, now)
+				}
 			}
 			resp := buildVerifyResponse(false, "agent_verifier_unconfigured", "", sk.Provider, sk.PrimaryHostname, now, errInvalidAgentPass)
 			resp.PrincipalType = "unknown_bot"
 			writeJSON(w, http.StatusOK, resp)
 			return
 		}
+	}
+
+	if ares.Valid && expectedAction == "" && isSelfCheckRequest(r, ares.Action) {
+		selfCheck = true
 	}
 
 	if ares.Valid {
@@ -604,9 +639,11 @@ func (s *Server) handleVerifyAgent(w http.ResponseWriter, r *http.Request, sk co
 			consumed, err := s.store.Consume(r.Context(), ares.ReplayKey, ttl)
 			if err != nil {
 				s.metrics.IncRejected()
-				s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
-				if rec := s.getUsage(); rec != nil {
-					rec.RecordRejected(sk.Sitekey, now)
+				if !selfCheck {
+					s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
+					if rec := s.getUsage(); rec != nil {
+						rec.RecordRejected(sk.Sitekey, now)
+					}
 				}
 				resp := buildVerifyResponse(false, "internal_store_error", ares.JTI, ares.AuthMethod, sk.PrimaryHostname, now, errInternalError)
 				resp.PrincipalType = "unknown_bot"
@@ -617,9 +654,11 @@ func (s *Server) handleVerifyAgent(w http.ResponseWriter, r *http.Request, sk co
 			}
 			if !consumed {
 				s.metrics.IncRejected()
-				s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
-				if rec := s.getUsage(); rec != nil {
-					rec.RecordRejected(sk.Sitekey, now)
+				if !selfCheck {
+					s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
+					if rec := s.getUsage(); rec != nil {
+						rec.RecordRejected(sk.Sitekey, now)
+					}
 				}
 				resp := buildVerifyResponse(false, "replayed", ares.JTI, ares.AuthMethod, sk.PrimaryHostname, now, errTimeoutOrDuplicate)
 				resp.PrincipalType = "unknown_bot"
@@ -630,11 +669,13 @@ func (s *Server) handleVerifyAgent(w http.ResponseWriter, r *http.Request, sk co
 			}
 		}
 		s.metrics.IncAgentVerified()
-		s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeAgentVerified, 0, now)
-		if rec := s.getUsage(); rec != nil {
-			rec.RecordVerified(sk.Sitekey, now)
-			if ar, ok := rec.(agentVerifiedRecorder); ok {
-				ar.RecordAgentVerifiedAt(sk.Sitekey, now)
+		if !selfCheck {
+			s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeAgentVerified, 0, now)
+			if rec := s.getUsage(); rec != nil {
+				rec.RecordVerified(sk.Sitekey, now)
+				if ar, ok := rec.(agentVerifiedRecorder); ok {
+					ar.RecordAgentVerifiedAt(sk.Sitekey, now)
+				}
 			}
 		}
 		resp := buildVerifyResponse(true, "verified", ares.JTI, ares.AuthMethod, sk.PrimaryHostname, now, nil)
@@ -647,9 +688,11 @@ func (s *Server) handleVerifyAgent(w http.ResponseWriter, r *http.Request, sk co
 	}
 
 	s.metrics.IncRejected()
-	s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
-	if rec := s.getUsage(); rec != nil {
-		rec.RecordRejected(sk.Sitekey, now)
+	if !selfCheck {
+		s.autoPilot.Record(sk.Sitekey, adaptive.OutcomeRejected, 0, now)
+		if rec := s.getUsage(); rec != nil {
+			rec.RecordRejected(sk.Sitekey, now)
+		}
 	}
 	codes := agentReasonToErrorCodes[ares.Reason]
 	if len(codes) == 0 {

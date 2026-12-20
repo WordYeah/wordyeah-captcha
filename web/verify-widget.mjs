@@ -105,11 +105,16 @@ function checkFileGates(filePath, label, isMin) {
     "CanvasText",
     "Highlight",
     "ButtonText",
-    "无言验证",
-    "WordYeah"
+    "无言核验",
+    "WordYeah",
+    "data-wy-mode",
+    "data-wy-whitelabel",
+    "data-wy-brand",
+    "data-wy-state"
   ]) {
     assert.ok(src.includes(token), `${label} missing required token: ${token}`);
   }
+  assert.ok(!src.includes("无言验证"), `${label} must upgrade default brand to 无言核验`);
   return { src, rawBytes, gzipBytes };
 }
 
@@ -493,6 +498,10 @@ async function runRuntimeTests(src, label, { isMin = false } = {}) {
   }
 
   const card = elEn.firstChild;
+  assert.equal(elEn.getAttribute("data-wy-mode"), "checkbox");
+  assert.equal(elEn.getAttribute("data-wy-whitelabel"), "false");
+  assert.equal(elEn.getAttribute("data-wy-brand"), "WordYeah");
+  assert.equal(elEn.getAttribute("data-wy-state"), "idle");
   assert.equal(card.getAttribute("t"), "dark");
   assert.equal(card.getAttribute("m"), "checkbox");
   assert.equal(card.children[1].lastChild.textContent, "WordYeah");
@@ -513,6 +522,7 @@ async function runRuntimeTests(src, label, { isMin = false } = {}) {
   assert.equal(degradeEvCalled, true, "wordyeah:degrade event should fire");
   assert.equal(degradedEvDetail && degradedEvDetail.reason, "timeout", "wordyeah:degraded event should fire with reason");
   assert.equal(card.getAttribute("s"), "dg", "Card state should be dg");
+  assert.equal(elEn.getAttribute("data-wy-state"), "dg", "Host data-wy-state should be dg");
   assert.equal(degradedPayloads.length, 1, "Degrade endpoint should be called");
 
   // White-label brand="" + invisible mode + keyboard trigger test
@@ -546,6 +556,9 @@ async function runRuntimeTests(src, label, { isMin = false } = {}) {
   });
   assert.equal(elWl.firstChild.children[1].style.display, "none", "White-label brand='' must hide badge");
   assert.equal(elWl.firstChild.getAttribute("m"), "invisible");
+  assert.equal(elWl.getAttribute("data-wy-mode"), "invisible");
+  assert.equal(elWl.getAttribute("data-wy-whitelabel"), "false");
+  assert.equal(elWl.getAttribute("data-wy-brand"), "");
   assert.notEqual(
     elWl.firstChild.firstChild.getAttribute("aria-describedby"),
     descId,
@@ -556,6 +569,19 @@ async function runRuntimeTests(src, label, { isMin = false } = {}) {
   assert.ok(verifiedToken, "Invisible mode must auto-solve and return token");
   assert.equal(elWl.firstChild.lastChild.value, verifiedToken, "Hidden input must store solved token");
   assert.equal(elWl.firstChild.getAttribute("s"), "ok");
+  assert.equal(elWl.getAttribute("data-wy-state"), "ok");
+
+  // Explicit data-whitelabel="true" + auto mode host semantic attributes
+  const elTrueWl = env2.makeEl("div", {
+    "data-sitekey": "pk_true_wl",
+    "data-whitelabel": "true",
+    "data-auto": "true",
+    "data-lang": "zh"
+  });
+  env2.sandbox.wordyeahChallenge.render(elTrueWl);
+  assert.equal(elTrueWl.getAttribute("data-wy-mode"), "auto");
+  assert.equal(elTrueWl.getAttribute("data-wy-whitelabel"), "true");
+  assert.equal(elTrueWl.getAttribute("data-wy-brand"), "");
 
   // 3. Dual-node automatic failover: primary 500 -> official fallback 200 (wenpai.net -> wuyan.org)
   const envFo = createMockDom({ lang: "zh-CN", workerBehavior: "throw_csp" });
@@ -707,6 +733,7 @@ async function runRuntimeTests(src, label, { isMin = false } = {}) {
   assert.equal(closedDegraded, false, "fail-closed must not emit wordyeah:degraded");
   assert.ok(closedError, "fail-closed must emit wordyeah:error");
   assert.equal(elClosed.firstChild.getAttribute("s"), "err");
+  assert.equal(elClosed.getAttribute("data-wy-state"), "err");
   assert.equal(closedBtn.getAttribute("aria-invalid"), "true", "Error state must set aria-invalid=true");
   assert.ok(closedStatus.textContent.toLowerCase().includes("retry"), "Error state must update describedby status with retry guidance");
 
@@ -727,6 +754,7 @@ async function runRuntimeTests(src, label, { isMin = false } = {}) {
     await fn();
   }
   assert.equal(elClosed.firstChild.getAttribute("s"), "ok");
+  assert.equal(elClosed.getAttribute("data-wy-state"), "ok");
   assert.equal(closedBtn.getAttribute("aria-checked"), "true");
   assert.equal(closedBtn.getAttribute("aria-invalid"), "false");
   assert.equal(closedStatus.textContent, "Verified");
@@ -1046,11 +1074,16 @@ async function runRuntimeTests(src, label, { isMin = false } = {}) {
     elShadow.addEventListener("wordyeah:degraded", () => { shadowDegraded = true; });
 
     const shadowId = envShadow.sandbox.wordyeahChallenge.render(elShadow);
+    assert.equal(elShadow.getAttribute("data-wy-mode"), "checkbox");
+    assert.equal(elShadow.getAttribute("data-wy-whitelabel"), "false");
+    assert.equal(elShadow.getAttribute("data-wy-brand"), "无言核验");
+    assert.equal(elShadow.getAttribute("data-wy-state"), "idle");
     assert.ok(elShadow.shadowRoot, "Host element must attach open ShadowRoot");
     assert.equal(elShadow.shadowRoot.mode, "open", "ShadowRoot must be open mode");
     assert.equal(envShadow.headChildren.length, 0, "Shadow DOM mode must NOT pollute document.head with global style");
 
     const shadowCard = elShadow.shadowRoot.firstChild;
+    assert.equal(shadowCard.children[1].lastChild.textContent, "无言核验", "Default ZH brand must be 无言核验");
     const shadowStyle = elShadow.shadowRoot.children.find((n) => n.tagName === "STYLE");
     assert.ok(shadowStyle, "Scoped <style> must be mounted inside ShadowRoot");
     assert.equal(shadowStyle.getAttribute("nonce"), "nonce-shadow-1", "CSP nonce must be set on ShadowRoot <style>");
@@ -1079,13 +1112,21 @@ async function runRuntimeTests(src, label, { isMin = false } = {}) {
     assert.equal(lightInput.getAttribute("type"), "hidden");
     assert.equal(lightInput.name, "wordyeah_token");
 
-    // Click checkbox on non-HTTPS origin (crypto.subtle === undefined) -> solves via pure-JS SHA-256!
+    // Click checkbox on non-HTTPS origin (crypto.subtle === undefined) -> transitions through busy to ok via pure-JS SHA-256!
+    let sawBusyOnHost = false;
+    const origFetch = envShadow.sandbox.fetch;
+    envShadow.sandbox.fetch = async (url, init) => {
+      if (elShadow.getAttribute("data-wy-state") === "busy") sawBusyOnHost = true;
+      return origFetch(url, init);
+    };
     for (const fn of shadowBtn.listeners.get("click") || []) {
       await fn();
     }
+    assert.equal(sawBusyOnHost, true, "Host data-wy-state must transition to busy while solving");
     assert.equal(shadowDegraded, false, "HTTP origin must NOT degrade when pure-JS SHA-256 fallback is available");
     assert.ok(shadowVerified && shadowVerified.token, "HTTP Shadow DOM widget must emit wordyeah:verified with token");
     assert.equal(shadowCard.getAttribute("s"), "ok");
+    assert.equal(elShadow.getAttribute("data-wy-state"), "ok");
     assert.equal(shadowBtn.getAttribute("aria-checked"), "true", "Verified checkbox must set aria-checked=true");
     assert.equal(lightInput.value, shadowVerified.token, "Light DOM hidden <input> must hold solved token for form submission");
 
@@ -1094,6 +1135,7 @@ async function runRuntimeTests(src, label, { isMin = false } = {}) {
     assert.equal(lightInput.value, "", "reset() must clear Light DOM hidden input");
     assert.equal(shadowBtn.getAttribute("aria-checked"), "false", "reset() must reset aria-checked to false");
     assert.equal(shadowCard.getAttribute("s"), "idle");
+    assert.equal(elShadow.getAttribute("data-wy-state"), "idle");
   }
 
   console.log(`[runtime] ${label}: ALL PASSED`);

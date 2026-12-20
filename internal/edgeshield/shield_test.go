@@ -115,6 +115,12 @@ func TestInterstitialHTMLZeroExternalDomains(t *testing.T) {
 	if !strings.Contains(html, "正在核验当前连接") || strings.Contains(html, "https://") || strings.Contains(html, "http://") {
 		t.Fatalf("interstitial must be localized ZH and contain zero external URLs")
 	}
+	if !strings.Contains(html, "<title>安全连接核验 · 无言静盾</title>") || strings.Contains(html, "无言验证") {
+		t.Fatalf("ZH interstitial must use updated 无言静盾 title")
+	}
+	if !strings.Contains(html, `<meta name="wordyeah-edgeshield" content="1">`) || !strings.Contains(html, `<main class="card" data-wordyeah-edgeshield="1"`) {
+		t.Fatalf("interstitial must expose wordyeah-edgeshield meta tag and main data attribute")
+	}
 	if !strings.Contains(html, "Please enable cookies to continue / 请启用浏览器 Cookie 后重试") {
 		t.Fatalf("interstitial must include bilingual cookie-disabled fallback message")
 	}
@@ -122,6 +128,12 @@ func TestInterstitialHTMLZeroExternalDomains(t *testing.T) {
 		t.Fatalf("interstitial must include solver deadline and sessionStorage reload cap")
 	}
 	withNonce := RenderInterstitialHTML("tok", "nonce", 4, "/_wy_edge/pass", "en-US", "abc123_+/=\"<bad>")
+	if !strings.Contains(withNonce, "<title>Security Verification · WordYeah Edge Shield</title>") {
+		t.Fatalf("EN interstitial must use Security Verification · WordYeah Edge Shield title")
+	}
+	if !strings.Contains(withNonce, `<meta name="wordyeah-edgeshield" content="1">`) || !strings.Contains(withNonce, `data-wordyeah-edgeshield="1"`) {
+		t.Fatalf("EN interstitial must expose wordyeah-edgeshield markers")
+	}
 	if !strings.Contains(withNonce, `<style nonce="abc123_+/=bad">`) || !strings.Contains(withNonce, `<script nonce="abc123_+/=bad">`) {
 		t.Fatalf("interstitial must emit sanitized CSP nonce on style and script tags")
 	}
