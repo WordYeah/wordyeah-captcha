@@ -66,7 +66,7 @@ func RenderInterstitialHTML(token, nonce string, difficulty int, passEndpoint, a
 
 	if isZH {
 		langAttr = "zh-CN"
-		title = "安全连接核验 · 无言静盾"
+		title = "安全连接核验 · 无言边缘盾"
 		heading = "正在核验当前连接"
 		desc = "边缘防护正在后台完成轻量安全核验，完成后将自动进入页面。"
 		statusInit = "正在完成浏览器安全计算..."

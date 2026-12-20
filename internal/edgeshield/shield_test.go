@@ -115,8 +115,8 @@ func TestInterstitialHTMLZeroExternalDomains(t *testing.T) {
 	if !strings.Contains(html, "正在核验当前连接") || strings.Contains(html, "https://") || strings.Contains(html, "http://") {
 		t.Fatalf("interstitial must be localized ZH and contain zero external URLs")
 	}
-	if !strings.Contains(html, "<title>安全连接核验 · 无言静盾</title>") || strings.Contains(html, "无言验证") {
-		t.Fatalf("ZH interstitial must use updated 无言静盾 title")
+	if !strings.Contains(html, "<title>安全连接核验 · 无言边缘盾</title>") || strings.Contains(html, "无言验证") {
+		t.Fatalf("ZH interstitial must use updated 无言边缘盾 title")
 	}
 	if !strings.Contains(html, `<meta name="wordyeah-edgeshield" content="1">`) || !strings.Contains(html, `<main class="card" data-wordyeah-edgeshield="1"`) {
 		t.Fatalf("interstitial must expose wordyeah-edgeshield meta tag and main data attribute")

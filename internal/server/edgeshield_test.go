@@ -158,8 +158,8 @@ func TestEdgeShieldEndToEndFlow(t *testing.T) {
 		t.Fatalf("expected 202 challenge HTML, got %d", rec.Code)
 	}
 	html := rec.Body.String()
-	if !strings.Contains(html, "<title>安全连接核验 · 无言静盾</title>") || !strings.Contains(html, `<meta name="wordyeah-edgeshield" content="1">`) || !strings.Contains(html, `data-wordyeah-edgeshield="1"`) {
-		t.Fatalf("expected 无言静盾 title and wordyeah-edgeshield semantic markers in interstitial HTML")
+	if !strings.Contains(html, "<title>安全连接核验 · 无言边缘盾</title>") || !strings.Contains(html, `<meta name="wordyeah-edgeshield" content="1">`) || !strings.Contains(html, `data-wordyeah-edgeshield="1"`) {
+		t.Fatalf("expected 无言边缘盾 title and wordyeah-edgeshield semantic markers in interstitial HTML")
 	}
 	mTok := regexp.MustCompile(`var T="([^"]+)",N="([^"]+)"`).FindStringSubmatch(html)
 	if len(mTok) != 3 {
