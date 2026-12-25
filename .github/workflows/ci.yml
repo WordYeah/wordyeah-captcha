@@ -8,10 +8,12 @@ on:
 
 jobs:
   go-server:
-    runs-on: ubuntu-latest
+    runs-on: linux-arm64
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          github-server-url: https://feicode.com
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -42,10 +44,12 @@ jobs:
         run: (cd sdk/go && go test -race -count=1 ./...)
 
   widget-and-sdks:
-    runs-on: ubuntu-latest
+    runs-on: linux-arm64
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          github-server-url: https://feicode.com
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -76,11 +80,13 @@ jobs:
           php sdk/php/tests/run.php
 
   docker-build:
-    runs-on: ubuntu-latest
+    runs-on: linux-arm64
     needs: [go-server, widget-and-sdks]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          github-server-url: https://feicode.com
 
       - name: Build container image
         run: docker build -t wordyeah-captcha:ci .
