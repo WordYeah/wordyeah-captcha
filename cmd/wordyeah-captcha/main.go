@@ -19,7 +19,7 @@ import (
 	"github.com/wordyeah/wordyeah-captcha/internal/store"
 )
 
-var version = "v0.9.4"
+var version = "v0.9.5"
 
 func main() {
 	flags, err := parseFlags(os.Args[1:], os.Stderr)
