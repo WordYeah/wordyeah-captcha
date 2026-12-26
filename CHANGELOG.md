@@ -4,6 +4,14 @@ All notable changes to WordYeah Captcha will be documented in this file.
 
 The format is based on Keep a Changelog, and this project adheres to Semantic Versioning.
 
+## [0.9.5] - 2026-12-26
+
+### Changed
+- Upgraded public brand wording to **WordYeah Verify（无言核验）** and **WordYeah Edge Shield（无言边缘盾）** across widget UI and Edge Shield challenge templates while preserving full backwards compatibility for existing domains, REST routes, and `data-wordyeah-challenge` attributes.
+- Exposed structured host state attributes (`data-wy-mode`, `data-wy-whitelabel`, `data-wy-brand`, `data-wy-state`) and Edge Shield `<meta name="wordyeah-edgeshield" content="1">` marker for automated visual/DOM verification.
+- Isolated console self-check requests (`X-WordYeah-Self-Check: 1`) from real customer traffic telemetry.
+- Aligned default `install.sh` target version and CLI `-version` string to `v0.9.5`.
+
 ## [0.9.4] - 2026-12-19
 
 ### Added
